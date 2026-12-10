@@ -12,6 +12,7 @@ lifeos-core = { path = "../../crates/lifeos-core" }
 lifeos-desktop = { path = "../../crates/lifeos-desktop" }
 lifeos-ipc = { path = "../../crates/lifeos-ipc" }
 lifeos-storage = { path = "../../crates/lifeos-storage" }
+lifeos-sync = { path = "../../crates/lifeos-sync" }
 lifeos-windows = { path = "../../crates/lifeos-windows" }
 serde.workspace = true
 serde_json.workspace = true

@@ -1,0 +1,29 @@
+[package]
+name = "lifeos-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+getrandom.workspace = true
+hex.workspace = true
+lifeos-contracts = { path = "../lifeos-contracts" }
+lifeos-storage = { path = "../lifeos-storage" }
+rcgen.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+] }
+
+[lints]
+workspace = true

@@ -6,7 +6,8 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDI_APPLICATION, LoadIconW, MF_STRING,
@@ -57,6 +58,32 @@ impl TrayIcon {
 
     pub fn taskbar_created_msg(&self) -> u32 {
         self.taskbar_created_msg
+    }
+
+    pub fn show_balloon(&self, title: &str, body: &str) {
+        if !self.added {
+            return;
+        }
+        let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = self.hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+        let t_wide = to_wide_null(title);
+        let nt = t_wide.len().min(nid.szInfoTitle.len());
+        nid.szInfoTitle[..nt].copy_from_slice(&t_wide[..nt]);
+        if nt == nid.szInfoTitle.len() {
+            nid.szInfoTitle[nt - 1] = 0;
+        }
+        let b_wide = to_wide_null(body);
+        let nb = b_wide.len().min(nid.szInfo.len());
+        nid.szInfo[..nb].copy_from_slice(&b_wide[..nb]);
+        if nb == nid.szInfo.len() {
+            nid.szInfo[nb - 1] = 0;
+        }
+        // SAFETY: Valid NOTIFYICONDATAW struct on HWND thread.
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
     }
 
     pub fn ensure_registered(&mut self) {

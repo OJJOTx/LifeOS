@@ -112,6 +112,9 @@ mod imp {
     const TIMER_PRESENCE_ID: usize = 2;
     const TIMER_POWER_ID: usize = 3;
     const WM_APP_STOP: u32 = WM_APP + 1;
+    const WM_APP_BALLOON: u32 = WM_APP + 21;
+
+    static PENDING_BALLOON: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
 
     pub type EventSink = Arc<dyn Fn(NativeEvent) -> bool + Send + Sync>;
 
@@ -628,6 +631,19 @@ mod imp {
                 unsafe { DestroyWindow(hwnd) };
                 0
             }
+            WM_APP_BALLOON => {
+                if let Some(lock) = PENDING_BALLOON.get()
+                    && let Ok(mut guard) = lock.lock()
+                    && let Some((title, body)) = guard.take()
+                {
+                    TRAY_ICON.with(|cell| {
+                        if let Some(ref tray) = *cell.borrow() {
+                            tray.show_balloon(&title, &body);
+                        }
+                    });
+                }
+                0
+            }
             WM_DESTROY => {
                 TRAY_ICON.with(|cell| {
                     let _ = cell.borrow_mut().take();
@@ -662,6 +678,20 @@ mod imp {
             // SAFETY: raw is a valid hidden top-level HWND created by this process.
             unsafe {
                 PostMessageW(raw as HWND, WM_APP_STOP, 0, 0);
+            }
+        }
+    }
+
+    pub fn show_tray_balloon(title: &str, body: &str) {
+        let raw = MESSAGE_HWND.load(Ordering::SeqCst);
+        if raw != 0 {
+            let lock = PENDING_BALLOON.get_or_init(|| Mutex::new(None));
+            if let Ok(mut guard) = lock.lock() {
+                *guard = Some((title.to_string(), body.to_string()));
+            }
+            // SAFETY: raw is a valid hidden top-level HWND created by this process.
+            unsafe {
+                PostMessageW(raw as HWND, WM_APP_BALLOON, 0, 0);
             }
         }
     }
@@ -858,6 +888,7 @@ mod stub {
     pub type EventSink = Arc<dyn Fn(NativeEvent) -> bool + Send + Sync>;
 
     pub fn request_message_loop_stop() {}
+    pub fn show_tray_balloon(_title: &str, _body: &str) {}
     pub fn run_message_loop(_sink: EventSink) -> Result<(), WindowsError> {
         Err(WindowsError::UnsupportedPlatform)
     }

@@ -133,7 +133,7 @@ fn check_01_schema_version_and_foreign_keys() {
         .connection()
         .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_version, 2);
+    assert_eq!(user_version, 3);
     assert_eq!(fk, 1);
 }
 
@@ -176,11 +176,74 @@ fn v1_upgrade_from_v0_creates_backup_and_preserves_data() {
 
     let storage = Storage::open(&db).unwrap();
     let health = storage.health(true).unwrap();
-    assert_eq!(health.schema_user_version, 2);
+    assert_eq!(health.schema_user_version, 3);
     assert_eq!(health.integrity_ok, Some(true));
     assert_eq!(intervals_of(&storage, g).len(), 1);
     let backup_path = db.with_file_name(format!(
         "{}.pre_v1.bak",
+        db.file_name().unwrap().to_str().unwrap()
+    ));
+    assert!(backup_path.exists());
+    drop(storage);
+    let _ = std::fs::remove_file(&backup_path);
+    cleanup_db(&db);
+}
+
+#[test]
+fn v2_upgrade_from_v1_creates_backup_and_preserves_data() {
+    let db = temp_db_path("upgrade-v2-v3");
+    let g = uid("upgrade-v2-gen");
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
+            .unwrap();
+        conn.execute_batch(include_str!("../migrations/001_initial.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../migrations/002_v1_plans_and_rules.sql"))
+            .unwrap();
+        let dev = uid("upgrade-v2-dev");
+        conn.execute(
+            "INSERT INTO devices (device_id, platform, label, enrolled_utc_ms) VALUES (?1, 'windows', 'pc', ?2)",
+            params![dev.to_string(), BASE_UTC_MS],
+        )
+        .unwrap();
+        let s: i64 = conn
+            .query_row(
+                "INSERT INTO streams (device_id, stream_key, kind) VALUES (?1, 'fg', 'foreground') RETURNING stream_id",
+                params![dev.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO generations (generation_id, stream_id, boot_key, session_key, clock_basis, anchor_utc_ms)
+             VALUES (?1, ?2, 'b', 's', 'monotonic', ?3)",
+            params![g.to_string(), s, BASE_UTC_MS],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO intervals (stream_id, generation_id, start_offset_ms, end_offset_ms, start_utc_ms, end_utc_ms, coverage, state_key, subject_key)
+             VALUES (?1, ?2, 0, 5000, ?3, ?4, 'observed', 'focused', 'app:editor')",
+            params![s, g.to_string(), BASE_UTC_MS, BASE_UTC_MS + 5000],
+        )
+        .unwrap();
+    }
+
+    let storage = Storage::open(&db).unwrap();
+    let health = storage.health(true).unwrap();
+    assert_eq!(health.schema_user_version, 3);
+    assert_eq!(health.integrity_ok, Some(true));
+    assert_eq!(intervals_of(&storage, g).len(), 1);
+    let focus_feat: i64 = storage
+        .connection()
+        .query_row(
+            "SELECT focus_control_feature_enabled FROM automation_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(focus_feat, 0);
+    let backup_path = db.with_file_name(format!(
+        "{}.pre_v2.bak",
         db.file_name().unwrap().to_str().unwrap()
     ));
     assert!(backup_path.exists());

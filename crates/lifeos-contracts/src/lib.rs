@@ -584,6 +584,51 @@ pub enum Request {
     WallpaperPrivacy {
         hidden: bool,
     },
+    SyncStatus,
+    SyncEnable {
+        bind_addr: String,
+    },
+    SyncDisable,
+    SyncDevices,
+    SyncRevoke {
+        peer_id: Uuid,
+        purge: bool,
+    },
+    PairCreate,
+    PairList,
+    PairApprove {
+        invite_id: String,
+        csr_fingerprint: String,
+        scopes: Vec<String>,
+    },
+    PairCancel {
+        invite_id: String,
+    },
+    AutomationStatus,
+    AutomationConsent,
+    AutomationRevoke,
+    AutomationOutbox,
+    AutomationDryRun {
+        event_type: String,
+        session_id: Option<String>,
+        confidence: Option<String>,
+        sustained_seconds: Option<i64>,
+        quiet: bool,
+        private: bool,
+        conflict: bool,
+    },
+    FocusStart {
+        session_id: String,
+        duration_sec: i64,
+        lecture_id: Option<String>,
+    },
+    FocusStop {
+        session_id: String,
+    },
+    FocusEnableRemoteControl {
+        ack_safety_gate: bool,
+    },
+    FocusDisableRemoteControl,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -868,10 +913,96 @@ pub enum Response {
         width: u32,
         height: u32,
     },
+    SyncStatus(SyncStatusInfo),
+    SyncDevices {
+        devices: Vec<PairedDeviceInfo>,
+    },
+    PairInvite(PairingInviteInfo),
+    PairInvites {
+        invites: Vec<PairingInviteInfo>,
+    },
+    AutomationStatus(AutomationStatusInfo),
+    AutomationOutbox {
+        rows: Vec<OutboxRowInfo>,
+    },
+    AutomationDryRun(AutomationDryRunResult),
     Error {
         code: String,
         message: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatusInfo {
+    pub enabled: bool,
+    pub bind_addr: Option<String>,
+    pub server_fingerprint: Option<String>,
+    pub active_devices: usize,
+    pub focus_control_feature_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedDeviceInfo {
+    pub peer_id: Uuid,
+    pub label: String,
+    pub epoch: String,
+    pub revision: u64,
+    pub active: bool,
+    pub scopes: Vec<String>,
+    pub cursor: u64,
+    pub cert_fingerprint: Option<String>,
+    pub last_collected_utc_ms: Option<i64>,
+    pub last_synced_utc_ms: Option<i64>,
+    pub last_live_utc_ms: Option<i64>,
+    pub phone_actual: String,
+    pub phone_confirmed_fresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingInviteInfo {
+    pub invite_id: String,
+    pub token: Option<String>,
+    pub server_fingerprint: Option<String>,
+    pub expires_utc_ms: i64,
+    pub attempts: u32,
+    pub state: String,
+    pub csr_fingerprint: Option<String>,
+    pub scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationStatusInfo {
+    pub consent: bool,
+    pub halted: bool,
+    pub policy_generation: u64,
+    pub focus_session: Option<String>,
+    pub focus_revision: u64,
+    pub focus_until: Option<i64>,
+    pub lecture_id: Option<String>,
+    pub notice_count: u32,
+    pub focus_control_feature_enabled: bool,
+    pub pending_outbox: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxRowInfo {
+    pub id: String,
+    pub event_id: String,
+    pub action: String,
+    pub session_id: String,
+    pub revision: u64,
+    pub generation: u64,
+    pub expires: i64,
+    pub status: String,
+    pub attempts: u32,
+    pub next_attempt: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationDryRunResult {
+    pub would_fire: bool,
+    pub reason: String,
+    pub actions: Vec<String>,
 }
 
 #[cfg(test)]
@@ -1007,5 +1138,139 @@ mod tests {
         let parsed_some: Envelope<Response> =
             serde_json::from_str(&json_some).expect("deserialize populated Plan");
         assert_eq!(some, parsed_some);
+    }
+
+    #[test]
+    fn v2_requests_and_responses_round_trip() {
+        let requests = vec![
+            Request::SyncStatus,
+            Request::SyncEnable {
+                bind_addr: "127.0.0.1:18443".to_string(),
+            },
+            Request::SyncDisable,
+            Request::SyncDevices,
+            Request::SyncRevoke {
+                peer_id: Uuid::nil(),
+                purge: true,
+            },
+            Request::PairCreate,
+            Request::PairList,
+            Request::PairApprove {
+                invite_id: Uuid::nil().to_string(),
+                csr_fingerprint: "a".repeat(64),
+                scopes: vec!["usage:write".to_string(), "snapshot:read".to_string()],
+            },
+            Request::PairCancel {
+                invite_id: Uuid::nil().to_string(),
+            },
+            Request::AutomationStatus,
+            Request::AutomationConsent,
+            Request::AutomationRevoke,
+            Request::AutomationOutbox,
+            Request::AutomationDryRun {
+                event_type: "context.off_plan".to_string(),
+                session_id: Some("s1".to_string()),
+                confidence: Some("high".to_string()),
+                sustained_seconds: Some(45),
+                quiet: false,
+                private: false,
+                conflict: false,
+            },
+            Request::FocusStart {
+                session_id: "s1".to_string(),
+                duration_sec: 1500,
+                lecture_id: None,
+            },
+            Request::FocusStop {
+                session_id: "s1".to_string(),
+            },
+            Request::FocusEnableRemoteControl {
+                ack_safety_gate: true,
+            },
+            Request::FocusDisableRemoteControl,
+        ];
+        for (idx, req) in requests.into_iter().enumerate() {
+            let env = Envelope::new(idx as u64 + 1, req);
+            let encoded = serde_json::to_string(&env).expect("serialize v2 request");
+            let decoded: Envelope<Request> =
+                serde_json::from_str(&encoded).expect("deserialize v2 request");
+            assert_eq!(env, decoded);
+        }
+
+        let responses = vec![
+            Response::SyncStatus(SyncStatusInfo {
+                enabled: false,
+                bind_addr: None,
+                server_fingerprint: None,
+                active_devices: 0,
+                focus_control_feature_enabled: false,
+            }),
+            Response::SyncDevices {
+                devices: vec![PairedDeviceInfo {
+                    peer_id: Uuid::nil(),
+                    label: "phone".to_string(),
+                    epoch: Uuid::nil().to_string(),
+                    revision: 1,
+                    active: true,
+                    scopes: vec!["usage:write".to_string()],
+                    cursor: 2,
+                    cert_fingerprint: Some("b".repeat(64)),
+                    last_collected_utc_ms: Some(1000),
+                    last_synced_utc_ms: Some(2000),
+                    last_live_utc_ms: None,
+                    phone_actual: "unavailable".to_string(),
+                    phone_confirmed_fresh: false,
+                }],
+            },
+            Response::PairInvite(PairingInviteInfo {
+                invite_id: Uuid::nil().to_string(),
+                token: Some("c".repeat(64)),
+                server_fingerprint: Some("d".repeat(64)),
+                expires_utc_ms: 120_000,
+                attempts: 0,
+                state: "open".to_string(),
+                csr_fingerprint: None,
+                scopes: vec![],
+            }),
+            Response::PairInvites { invites: vec![] },
+            Response::AutomationStatus(AutomationStatusInfo {
+                consent: false,
+                halted: false,
+                policy_generation: 0,
+                focus_session: None,
+                focus_revision: 0,
+                focus_until: None,
+                lecture_id: None,
+                notice_count: 0,
+                focus_control_feature_enabled: false,
+                pending_outbox: 0,
+            }),
+            Response::AutomationOutbox {
+                rows: vec![OutboxRowInfo {
+                    id: "e".repeat(64),
+                    event_id: "ev-1".to_string(),
+                    action: "notification.show".to_string(),
+                    session_id: "s1".to_string(),
+                    revision: 1,
+                    generation: 1,
+                    expires: 130,
+                    status: "pending".to_string(),
+                    attempts: 0,
+                    next_attempt: 100,
+                }],
+            },
+            Response::AutomationDryRun(AutomationDryRunResult {
+                would_fire: false,
+                reason: "disabled".to_string(),
+                actions: vec![],
+            }),
+        ];
+        for (idx, resp) in responses.into_iter().enumerate() {
+            let env = Envelope::new(idx as u64 + 100, resp);
+            let encoded = serde_json::to_string(&env).expect("serialize v2 response");
+            let decoded: Envelope<Response> =
+                serde_json::from_str(&encoded).expect("deserialize v2 response");
+            assert_eq!(env, decoded);
+        }
     }
 }

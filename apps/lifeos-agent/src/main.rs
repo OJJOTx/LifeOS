@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
@@ -11,14 +12,16 @@ use std::time::{Duration, Instant};
 use chrono::DateTime;
 use chrono_tz::Tz;
 use lifeos_contracts::{
-    AgentStatus, CloseReason, Coverage, DailySnapshot, ManualRecord, OverrideRecord, PayloadMap,
-    Platform, Request, Response, SnapshotFocus, SnapshotHealth, SnapshotOutcomes, SnapshotPrivacy,
-    SnapshotScore, SnapshotStudy, SnapshotTask, StreamKind, StreamStatus, WallpaperOwnershipRecord,
-    WallpaperStatusInfo, WallpaperTheme,
+    AgentStatus, AutomationDryRunResult, AutomationStatusInfo, CloseReason, Coverage,
+    DailySnapshot, ManualRecord, OutboxRowInfo, OverrideRecord, PayloadMap, Platform, Request,
+    Response, SnapshotFocus, SnapshotHealth, SnapshotOutcomes, SnapshotPrivacy, SnapshotScore,
+    SnapshotStudy, SnapshotTask, StreamKind, StreamStatus, SyncStatusInfo,
+    WallpaperOwnershipRecord, WallpaperStatusInfo, WallpaperTheme,
 };
 use lifeos_core::analytics::{
     self, ManualEntry, PlanInput, Slice, day_bounds, evaluate, unplanned_day,
 };
+use lifeos_core::automation;
 use lifeos_core::bus::{BusEvent, EventBus};
 use lifeos_core::context::{self, ContextOverride, ContextPlan, RuleConfig, SourceSpan};
 use lifeos_core::{Clock, ClockJumpDetector, StreamRecorder, StreamState, SystemClock};
@@ -30,12 +33,15 @@ use lifeos_desktop::render::{atomic_png, render};
 use lifeos_desktop::win_wallpaper::{ComDesktopWallpaper, is_fullscreen_suppressed};
 use lifeos_ipc::PipeServerHandle;
 use lifeos_storage::Storage;
+use lifeos_sync::pki::{is_allowed_private_bind, load_or_create_persistent_pki};
+use lifeos_sync::protocol;
+use lifeos_sync::tls::{HttpResponse, MtlsServerHandle, PeerAuth};
 use lifeos_windows::{
     ForegroundApp, IDLE_THRESHOLD_MS, InitialSessionState, NativeEvent, PowerSupply,
     ProcessResolver, SingletonGuard, WindowsError, boot_key, computer_name,
     current_foreground_hwnd, current_session_id, current_user_sid_string, hook_drop_count,
     query_initial_session_state, query_power_supply, query_presence_active,
-    request_message_loop_stop, run_message_loop,
+    request_message_loop_stop, run_message_loop, show_tray_balloon,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -106,11 +112,24 @@ struct WallpaperConfig {
     show_score: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct SyncConfig {
+    enabled: bool,
+    bind_addr: Option<String>,
+}
+
 enum AgentMsg {
     Native(NativeEvent),
     Ipc {
         req: Box<Request>,
         reply: SyncSender<Response>,
+    },
+    SyncHttp {
+        method: String,
+        path: String,
+        peer: Option<PeerAuth>,
+        body: Vec<u8>,
+        reply: SyncSender<HttpResponse>,
     },
 }
 
@@ -168,6 +187,647 @@ fn load_wallpaper_config(storage: &Storage) -> WallpaperConfig {
 fn save_wallpaper_config(storage: &mut Storage, cfg: &WallpaperConfig, now_utc_ms: i64) {
     if let Ok(json) = serde_json::to_string(cfg) {
         let _ = storage.set_setting("wallpaper.config", &json, now_utc_ms);
+    }
+}
+
+fn load_sync_config(storage: &Storage) -> SyncConfig {
+    storage
+        .get_setting("sync.config")
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str::<SyncConfig>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_sync_config(storage: &mut Storage, cfg: &SyncConfig, now_utc_ms: i64) {
+    if let Ok(json) = serde_json::to_string(cfg) {
+        let _ = storage.set_setting("sync.config", &json, now_utc_ms);
+    }
+}
+
+fn active_mtls_peers(storage: &Storage) -> BTreeMap<String, PeerAuth> {
+    let mut out = BTreeMap::new();
+    if let Ok(reg) = protocol::active_peer_registry_on(storage.connection()) {
+        for (fp, (peer_id, scopes)) in reg {
+            out.insert(
+                fp.clone(),
+                PeerAuth {
+                    peer_id,
+                    scopes,
+                    fingerprint: fp,
+                },
+            );
+        }
+    }
+    out
+}
+
+fn start_mtls_server_for_bind(
+    bind_str: &str,
+    pki_dir: &Path,
+    storage: &Storage,
+    tx_core: SyncSender<AgentMsg>,
+) -> Result<(MtlsServerHandle, String), String> {
+    let addr: SocketAddr = bind_str
+        .parse()
+        .map_err(|e| format!("invalid bind socket address '{bind_str}': {e}"))?;
+    if !is_allowed_private_bind(addr.ip()) {
+        return Err(format!(
+            "refusing non-private bind address '{}' (must be loopback, RFC1918 LAN, or Tailscale CGNAT)",
+            addr.ip()
+        ));
+    }
+    let (ca, srv) =
+        load_or_create_persistent_pki(pki_dir, &[addr.ip()]).map_err(|e| e.to_string())?;
+    let srv_fp = srv.fingerprint.clone();
+    let initial_peers = active_mtls_peers(storage);
+    let handler = Arc::new(
+        move |method: &str, path: &str, peer: Option<&PeerAuth>, body: &[u8]| {
+            let (reply_tx, reply_rx) = sync_channel(1);
+            if tx_core
+                .try_send(AgentMsg::SyncHttp {
+                    method: method.to_string(),
+                    path: path.to_string(),
+                    peer: peer.cloned(),
+                    body: body.to_vec(),
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return HttpResponse::bad_request("agent busy");
+            }
+            reply_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| HttpResponse::bad_request("timeout"))
+        },
+    );
+    let handle =
+        MtlsServerHandle::start(addr, &ca.ca_cert_der, &srv, initial_peers, true, handler)?;
+    Ok((handle, srv_fp))
+}
+
+fn automation_status_from_storage(storage: &Storage) -> Result<AutomationStatusInfo, String> {
+    let s = automation::state_on(storage.connection()).map_err(|e| e.to_string())?;
+    let rows = automation::rows_on(storage.connection()).map_err(|e| e.to_string())?;
+    let pending_outbox = rows
+        .iter()
+        .filter(|r| matches!(r.status.as_str(), "pending" | "inflight"))
+        .count();
+    Ok(AutomationStatusInfo {
+        consent: s.consent,
+        halted: s.halted,
+        policy_generation: s.policy_generation.max(0) as u64,
+        focus_session: s.focus_session,
+        focus_revision: s.focus_revision.max(0) as u64,
+        focus_until: s.focus_until,
+        lecture_id: s.lecture_id,
+        notice_count: s.notice_count.max(0) as u32,
+        focus_control_feature_enabled: s.focus_control_feature_enabled,
+        pending_outbox,
+    })
+}
+
+struct V2Runtime<'a> {
+    storage: &'a mut Storage,
+    bus: &'a mut EventBus,
+    clock: &'a SystemClock,
+    pki_dir: &'a Path,
+    sync_cfg: &'a mut SyncConfig,
+    mtls_srv: &'a mut Option<MtlsServerHandle>,
+    srv_fp: &'a mut Option<String>,
+    tx_core: &'a SyncSender<AgentMsg>,
+    pause_state: &'a PausedSetting,
+    wallpaper_privacy: bool,
+    browser_seen: bool,
+    lecture_seen: bool,
+}
+
+fn handle_v2_ipc_request(req: Request, v2: V2Runtime<'_>) -> Response {
+    let now = v2.clock.now_utc_ms();
+    let now_sec = now / 1000;
+    match req {
+        Request::SyncStatus => {
+            let devices = protocol::list_devices_on(v2.storage.connection()).unwrap_or_default();
+            let active_devices = devices.iter().filter(|d| d.active).count();
+            let feat = automation::state_on(v2.storage.connection())
+                .map(|s| s.focus_control_feature_enabled)
+                .unwrap_or(false);
+            Response::SyncStatus(SyncStatusInfo {
+                enabled: v2.sync_cfg.enabled && v2.mtls_srv.is_some(),
+                bind_addr: v2
+                    .mtls_srv
+                    .as_ref()
+                    .map(|s| s.addr().to_string())
+                    .or_else(|| v2.sync_cfg.bind_addr.clone()),
+                server_fingerprint: v2.srv_fp.clone(),
+                active_devices,
+                focus_control_feature_enabled: feat,
+            })
+        }
+        Request::SyncEnable { bind_addr } => {
+            if let Some(old) = v2.mtls_srv.take() {
+                old.stop();
+            }
+            match start_mtls_server_for_bind(&bind_addr, v2.pki_dir, v2.storage, v2.tx_core.clone())
+            {
+                Ok((srv, fp)) => {
+                    let bound = srv.addr().to_string();
+                    *v2.mtls_srv = Some(srv);
+                    *v2.srv_fp = Some(fp.clone());
+                    v2.sync_cfg.enabled = true;
+                    v2.sync_cfg.bind_addr = Some(bound.clone());
+                    save_sync_config(v2.storage, v2.sync_cfg, now);
+                    let devices =
+                        protocol::list_devices_on(v2.storage.connection()).unwrap_or_default();
+                    let active_devices = devices.iter().filter(|d| d.active).count();
+                    let feat = automation::state_on(v2.storage.connection())
+                        .map(|s| s.focus_control_feature_enabled)
+                        .unwrap_or(false);
+                    Response::SyncStatus(SyncStatusInfo {
+                        enabled: true,
+                        bind_addr: Some(bound),
+                        server_fingerprint: Some(fp),
+                        active_devices,
+                        focus_control_feature_enabled: feat,
+                    })
+                }
+                Err(e) => Response::Error {
+                    code: "SYNC_BIND_REJECTED".to_string(),
+                    message: e,
+                },
+            }
+        }
+        Request::SyncDisable => {
+            if let Some(old) = v2.mtls_srv.take() {
+                old.stop();
+            }
+            v2.sync_cfg.enabled = false;
+            save_sync_config(v2.storage, v2.sync_cfg, now);
+            Response::Ack {
+                ok: true,
+                message: "sync server disabled".to_string(),
+            }
+        }
+        Request::SyncDevices => match protocol::list_devices_on(v2.storage.connection()) {
+            Ok(devices) => Response::SyncDevices { devices },
+            Err(e) => Response::Error {
+                code: "SYNC_ERROR".to_string(),
+                message: e.to_string(),
+            },
+        },
+        Request::SyncRevoke { peer_id, purge } => {
+            let pid = peer_id.hyphenated().to_string();
+            match protocol::revoke_on(v2.storage.connection_mut(), &pid, purge, now) {
+                Ok(fp_opt) => {
+                    if let (Some(fp), Some(srv)) = (fp_opt.as_deref(), v2.mtls_srv.as_ref()) {
+                        srv.revoke_fingerprint(fp);
+                        srv.set_peers(active_mtls_peers(v2.storage));
+                    }
+                    Response::Ack {
+                        ok: true,
+                        message: format!("revoked {pid} (purge={purge})"),
+                    }
+                }
+                Err(e) => Response::Error {
+                    code: "SYNC_REVOKE_ERROR".to_string(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        Request::PairCreate => {
+            if v2.srv_fp.is_none()
+                && let Ok((_ca, srv)) = load_or_create_persistent_pki(v2.pki_dir, &[])
+            {
+                *v2.srv_fp = Some(srv.fingerprint);
+            }
+            match protocol::create_invite_on(v2.storage.connection_mut(), now, v2.srv_fp.as_deref())
+            {
+                Ok(inv) => Response::PairInvite(inv),
+                Err(e) => Response::Error {
+                    code: "PAIR_CREATE_ERROR".to_string(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        Request::PairList => {
+            match protocol::list_invites_on(v2.storage.connection(), v2.srv_fp.as_deref()) {
+                Ok(invites) => Response::PairInvites { invites },
+                Err(e) => Response::Error {
+                    code: "PAIR_LIST_ERROR".to_string(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        Request::PairApprove {
+            invite_id,
+            csr_fingerprint,
+            scopes,
+        } => {
+            match protocol::approve_invite_on(
+                v2.storage.connection_mut(),
+                &invite_id,
+                &csr_fingerprint,
+                &scopes,
+                now,
+            ) {
+                Ok(approved_scopes) => {
+                    let peer_id = Uuid::new_v4().hyphenated().to_string();
+                    let allow_usage = approved_scopes.iter().any(|s| s == "usage:write");
+                    match protocol::enroll_on(
+                        v2.storage.connection_mut(),
+                        &peer_id,
+                        "Paired Android",
+                        now,
+                        allow_usage,
+                        Some(&approved_scopes),
+                        Some(&csr_fingerprint),
+                    ) {
+                        Ok((epoch, rev)) => {
+                            if let Some(srv) = v2.mtls_srv.as_ref() {
+                                srv.set_peers(active_mtls_peers(v2.storage));
+                            }
+                            Response::Ack {
+                                ok: true,
+                                message: format!("approved peer={peer_id} epoch={epoch} rev={rev}"),
+                            }
+                        }
+                        Err(e) => Response::Error {
+                            code: "PAIR_ENROLL_ERROR".to_string(),
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                Err(e) => Response::Error {
+                    code: "PAIR_APPROVE_ERROR".to_string(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        Request::PairCancel { invite_id } => {
+            match protocol::cancel_invite_on(v2.storage.connection_mut(), &invite_id) {
+                Ok(()) => Response::Ack {
+                    ok: true,
+                    message: format!("cancelled invite {invite_id}"),
+                },
+                Err(e) => Response::Error {
+                    code: "PAIR_CANCEL_ERROR".to_string(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        Request::AutomationStatus => match automation_status_from_storage(v2.storage) {
+            Ok(st) => Response::AutomationStatus(st),
+            Err(e) => Response::Error {
+                code: "AUTOMATION_ERROR".to_string(),
+                message: e,
+            },
+        },
+        Request::AutomationConsent => {
+            if let Err(e) = automation::consent_on(v2.storage.connection_mut()) {
+                return Response::Error {
+                    code: "AUTOMATION_ERROR".to_string(),
+                    message: e.to_string(),
+                };
+            }
+            match automation_status_from_storage(v2.storage) {
+                Ok(st) => Response::AutomationStatus(st),
+                Err(e) => Response::Error {
+                    code: "AUTOMATION_ERROR".to_string(),
+                    message: e,
+                },
+            }
+        }
+        Request::AutomationRevoke => {
+            let ev = serde_json::json!({
+                "id": format!("revoke-{now}"),
+                "type": "automation.revoke",
+                "source": "user",
+                "time": now_sec,
+                "origin": "live",
+                "data": {},
+            });
+            if let Err(e) = automation::ingest_on(v2.storage.connection_mut(), "user", &ev, now_sec)
+            {
+                return Response::Error {
+                    code: "AUTOMATION_ERROR".to_string(),
+                    message: e.to_string(),
+                };
+            }
+            match automation_status_from_storage(v2.storage) {
+                Ok(st) => Response::AutomationStatus(st),
+                Err(e) => Response::Error {
+                    code: "AUTOMATION_ERROR".to_string(),
+                    message: e,
+                },
+            }
+        }
+        Request::AutomationOutbox => match automation::rows_on(v2.storage.connection()) {
+            Ok(rows) => Response::AutomationOutbox {
+                rows: rows
+                    .into_iter()
+                    .map(|r| OutboxRowInfo {
+                        id: r.id,
+                        event_id: r.event_id,
+                        action: r.action,
+                        session_id: r.session_id,
+                        revision: r.revision.max(0) as u64,
+                        generation: r.generation.max(0) as u64,
+                        expires: r.expires,
+                        status: r.status,
+                        attempts: r.attempts.max(0) as u32,
+                        next_attempt: r.next_attempt,
+                    })
+                    .collect(),
+            },
+            Err(e) => Response::Error {
+                code: "AUTOMATION_ERROR".to_string(),
+                message: e.to_string(),
+            },
+        },
+        Request::AutomationDryRun {
+            event_type,
+            session_id,
+            confidence,
+            sustained_seconds,
+            quiet,
+            private,
+            conflict,
+        } => match automation::dry_run_on(
+            v2.storage.connection(),
+            &event_type,
+            session_id.as_deref(),
+            confidence.as_deref(),
+            sustained_seconds,
+            quiet,
+            private,
+            conflict,
+            now_sec,
+        ) {
+            Ok(res) => Response::AutomationDryRun(AutomationDryRunResult {
+                would_fire: res.would_fire,
+                reason: res.reason,
+                actions: res.actions,
+            }),
+            Err(e) => Response::Error {
+                code: "AUTOMATION_ERROR".to_string(),
+                message: e.to_string(),
+            },
+        },
+        Request::FocusStart {
+            session_id,
+            duration_sec,
+            lecture_id,
+        } => {
+            let ev = serde_json::json!({
+                "id": format!("start-{session_id}-{now}"),
+                "type": "focus.start",
+                "source": "user",
+                "time": now_sec,
+                "origin": "live",
+                "data": {
+                    "session": session_id,
+                    "duration": duration_sec,
+                    "lecture_id": lecture_id,
+                },
+            });
+            match automation::ingest_on(v2.storage.connection_mut(), "user", &ev, now_sec) {
+                Ok(res) if res == "started" || res == "already active" => {
+                    match automation_status_from_storage(v2.storage) {
+                        Ok(st) => Response::AutomationStatus(st),
+                        Err(e) => Response::Error {
+                            code: "AUTOMATION_ERROR".to_string(),
+                            message: e,
+                        },
+                    }
+                }
+                Ok(reason) => Response::Error {
+                    code: "FOCUS_START_REJECTED".to_string(),
+                    message: reason,
+                },
+                Err(e) => Response::Error {
+                    code: "FOCUS_START_ERROR".to_string(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        Request::FocusStop { session_id } => {
+            let ev = serde_json::json!({
+                "id": format!("stop-{session_id}-{now}"),
+                "type": "focus.stop",
+                "source": "user",
+                "time": now_sec,
+                "origin": "live",
+                "data": { "session": session_id },
+            });
+            match automation::ingest_on(v2.storage.connection_mut(), "user", &ev, now_sec) {
+                Ok(_) => match automation_status_from_storage(v2.storage) {
+                    Ok(st) => Response::AutomationStatus(st),
+                    Err(e) => Response::Error {
+                        code: "AUTOMATION_ERROR".to_string(),
+                        message: e,
+                    },
+                },
+                Err(e) => Response::Error {
+                    code: "FOCUS_STOP_ERROR".to_string(),
+                    message: e.to_string(),
+                },
+            }
+        }
+        Request::FocusEnableRemoteControl { ack_safety_gate } => {
+            if !ack_safety_gate {
+                return Response::Error {
+                    code: "SAFETY_GATE_REQUIRED".to_string(),
+                    message: "ack_safety_gate must be true after completing native Redmi Note 10S safety gate (M7-07/M8-04)".to_string(),
+                };
+            }
+            if let Err(e) =
+                automation::set_focus_control_feature_on(v2.storage.connection_mut(), true)
+            {
+                return Response::Error {
+                    code: "AUTOMATION_ERROR".to_string(),
+                    message: e.to_string(),
+                };
+            }
+            match automation_status_from_storage(v2.storage) {
+                Ok(st) => Response::AutomationStatus(st),
+                Err(e) => Response::Error {
+                    code: "AUTOMATION_ERROR".to_string(),
+                    message: e,
+                },
+            }
+        }
+        Request::FocusDisableRemoteControl => {
+            if let Err(e) =
+                automation::set_focus_control_feature_on(v2.storage.connection_mut(), false)
+            {
+                return Response::Error {
+                    code: "AUTOMATION_ERROR".to_string(),
+                    message: e.to_string(),
+                };
+            }
+            match automation_status_from_storage(v2.storage) {
+                Ok(st) => Response::AutomationStatus(st),
+                Err(e) => Response::Error {
+                    code: "AUTOMATION_ERROR".to_string(),
+                    message: e,
+                },
+            }
+        }
+        _ => {
+            let _ = (
+                &v2.bus,
+                v2.pause_state,
+                v2.wallpaper_privacy,
+                v2.browser_seen,
+                v2.lecture_seen,
+            );
+            Response::Error {
+                code: "UNREACHABLE".to_string(),
+                message: "unexpected non-v2 request".to_string(),
+            }
+        }
+    }
+}
+
+fn handle_sync_http(
+    method: &str,
+    path: &str,
+    peer: Option<&PeerAuth>,
+    body: &[u8],
+    v2: &mut V2Runtime<'_>,
+) -> HttpResponse {
+    let Some(peer_auth) = peer else {
+        return HttpResponse::denied("DENIED");
+    };
+    let now = v2.clock.now_utc_ms();
+    let now_sec = now / 1000;
+
+    match (method, path) {
+        ("GET", "/v1/health") => {
+            let payload = serde_json::json!({
+                "ok": true,
+                "peer": peer_auth.peer_id,
+                "scopes": peer_auth.scopes,
+            });
+            HttpResponse::ok_json(serde_json::to_vec(&payload).unwrap_or_default())
+        }
+        ("GET", "/v1/time") => {
+            let payload = serde_json::json!({ "server_utc_ms": now });
+            HttpResponse::ok_json(serde_json::to_vec(&payload).unwrap_or_default())
+        }
+        ("POST", "/v1/sync/op") => {
+            if !peer_auth.has_scope("usage:write") {
+                return HttpResponse::denied("DENIED");
+            }
+            let Ok(op_val) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return HttpResponse::bad_request("invalid json");
+            };
+            match protocol::ingest_op_on(
+                v2.storage.connection_mut(),
+                &peer_auth.peer_id,
+                &op_val,
+                now,
+            ) {
+                Ok(ack) => HttpResponse::ok_json(serde_json::to_vec(&ack).unwrap_or_default()),
+                Err(e) => HttpResponse::bad_request(&e.to_string()),
+            }
+        }
+        ("GET", "/v1/snapshot/today") => {
+            if !peer_auth.has_scope("snapshot:read") {
+                return HttpResponse::denied("DENIED");
+            }
+            match build_daily_snapshot(
+                v2.storage,
+                v2.bus,
+                None,
+                now,
+                SnapshotRuntime {
+                    paused: v2.pause_state.paused,
+                    wallpaper_privacy: v2.wallpaper_privacy,
+                    browser_seen: v2.browser_seen,
+                    lecture_seen: v2.lecture_seen,
+                },
+            ) {
+                Ok(snap) => HttpResponse::ok_json(serde_json::to_vec(&snap).unwrap_or_default()),
+                Err(e) => HttpResponse::bad_request(&e),
+            }
+        }
+        ("POST", "/v1/focus/poll") => {
+            if !peer_auth.has_scope("focus:receive") {
+                return HttpResponse::denied("DENIED");
+            }
+            let req_val = serde_json::from_slice::<serde_json::Value>(body)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            let phone_actual = req_val
+                .get("phone_actual")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("available");
+            let _ = protocol::update_device_live_status_on(
+                v2.storage.connection_mut(),
+                &peer_auth.peer_id,
+                phone_actual,
+                true,
+                now,
+            );
+            let feat_enabled = automation::state_on(v2.storage.connection())
+                .map(|s| s.focus_control_feature_enabled)
+                .unwrap_or(false);
+            if !feat_enabled {
+                let payload = serde_json::json!({
+                    "command": null,
+                    "feature_enabled": false,
+                });
+                return HttpResponse::ok_json(serde_json::to_vec(&payload).unwrap_or_default());
+            }
+            match automation::pending_on(v2.storage.connection_mut(), now_sec) {
+                Ok(Some(cmd)) if cmd.action == "focus.apply" || cmd.action == "focus.release" => {
+                    let payload = serde_json::json!({
+                        "command": cmd,
+                        "feature_enabled": true,
+                    });
+                    HttpResponse::ok_json(serde_json::to_vec(&payload).unwrap_or_default())
+                }
+                _ => {
+                    let payload = serde_json::json!({
+                        "command": null,
+                        "feature_enabled": true,
+                    });
+                    HttpResponse::ok_json(serde_json::to_vec(&payload).unwrap_or_default())
+                }
+            }
+        }
+        ("POST", "/v1/focus/ack") => {
+            if !peer_auth.has_scope("focus:status") {
+                return HttpResponse::denied("DENIED");
+            }
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return HttpResponse::bad_request("invalid json");
+            };
+            let Some(cmd_id) = val.get("id").and_then(serde_json::Value::as_str) else {
+                return HttpResponse::bad_request("missing command id");
+            };
+            let Some(result) = val.get("result").and_then(serde_json::Value::as_str) else {
+                return HttpResponse::bad_request("missing result");
+            };
+            let phone_actual = val
+                .get("phone_actual")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(result);
+            let _ = protocol::update_device_live_status_on(
+                v2.storage.connection_mut(),
+                &peer_auth.peer_id,
+                phone_actual,
+                true,
+                now,
+            );
+            match automation::ack_on(v2.storage.connection_mut(), cmd_id, result, now_sec) {
+                Ok(()) => HttpResponse::ok_json(
+                    serde_json::to_vec(&serde_json::json!({"ok": true})).unwrap_or_default(),
+                ),
+                Err(e) => HttpResponse::bad_request(&e.to_string()),
+            }
+        }
+        _ => HttpResponse::not_found(),
     }
 }
 
@@ -350,6 +1010,25 @@ fn build_daily_snapshot(
             }
         };
 
+    let devices = protocol::list_devices_on(storage.connection()).unwrap_or_default();
+    let android_health = if devices.iter().any(|d| d.active) {
+        "available"
+    } else if devices.is_empty() {
+        "unavailable"
+    } else {
+        "revoked"
+    };
+    let active_phone = devices.iter().find(|d| d.active);
+    let auto_state = automation::state_on(storage.connection()).ok();
+    let focus_state = match auto_state.as_ref().and_then(|s| s.focus_session.as_ref()) {
+        Some(_) => "focus".to_string(),
+        None => "idle".to_string(),
+    };
+    let phone_actual = active_phone
+        .map(|d| d.phone_actual.clone())
+        .unwrap_or_else(|| "unavailable".to_string());
+    let phone_confirmed_fresh = active_phone.is_some_and(|d| d.phone_confirmed_fresh);
+
     let seq = bus.next_snapshot_seq();
     let snap = DailySnapshot {
         schema_version: 1,
@@ -368,9 +1047,9 @@ fn build_daily_snapshot(
         },
         outcomes: SnapshotOutcomes { completed, planned },
         focus: SnapshotFocus {
-            state: "idle".to_string(),
-            phone_actual: "unavailable".to_string(),
-            phone_confirmed_fresh: false,
+            state: focus_state,
+            phone_actual,
+            phone_confirmed_fresh,
         },
         health: SnapshotHealth {
             desktop: if rt.paused { "paused" } else { "available" }.to_string(),
@@ -386,7 +1065,7 @@ fn build_daily_snapshot(
                 "unknown"
             }
             .to_string(),
-            android: "unavailable".to_string(),
+            android: android_health.to_string(),
         },
         wallpaper_tasks,
         score,
@@ -662,6 +1341,10 @@ fn main() {
     let mut pause_state = load_paused_setting(&mut storage, now_utc);
     let mut wp_cfg = load_wallpaper_config(&storage);
     let mut wp_gate = RefreshGate::new(MIN_REFRESH_MS);
+    let mut sync_cfg = load_sync_config(&storage);
+    let pki_dir = dir.join("pki");
+    let mut mtls_srv: Option<MtlsServerHandle> = None;
+    let mut srv_fp: Option<String> = None;
     let mut bus = EventBus::new(Uuid::new_v4());
     let mut browser_seen = false;
     let mut lecture_seen = false;
@@ -716,6 +1399,20 @@ fn main() {
         }
     };
 
+    if sync_cfg.enabled
+        && let Some(ref bind_addr) = sync_cfg.bind_addr
+    {
+        match start_mtls_server_for_bind(bind_addr, &pki_dir, &storage, tx_core.clone()) {
+            Ok((srv, fp)) => {
+                mtls_srv = Some(srv);
+                srv_fp = Some(fp);
+            }
+            Err(e) => {
+                logger.log(clock.now_utc_ms(), &format!("sync autostart refused: {e}"));
+            }
+        }
+    }
+
     let tx_win = tx_core.clone();
     let msg_thread = std::thread::Builder::new()
         .name("lifeos-win32-loop".to_string())
@@ -731,10 +1428,11 @@ fn main() {
     logger.log(
         clock.now_utc_ms(),
         &format!(
-            "started v1 pid={} sqlite={} paused={}",
+            "started v2 pid={} sqlite={} paused={} sync_enabled={}",
             std::process::id(),
             Storage::sqlite_version(),
-            pause_state.paused
+            pause_state.paused,
+            mtls_srv.is_some()
         ),
     );
 
@@ -1465,12 +2163,71 @@ fn main() {
                         message: format!("wallpaper privacy={hidden}"),
                     });
                 }
+                v2_req => {
+                    let resp = handle_v2_ipc_request(
+                        v2_req,
+                        V2Runtime {
+                            storage: &mut storage,
+                            bus: &mut bus,
+                            clock: &clock,
+                            pki_dir: &pki_dir,
+                            sync_cfg: &mut sync_cfg,
+                            mtls_srv: &mut mtls_srv,
+                            srv_fp: &mut srv_fp,
+                            tx_core: &tx_core,
+                            pause_state: &pause_state,
+                            wallpaper_privacy: wp_cfg.privacy_hidden,
+                            browser_seen,
+                            lecture_seen,
+                        },
+                    );
+                    let _ = reply.send(resp);
+                }
             },
+            Ok(AgentMsg::SyncHttp {
+                method,
+                path,
+                peer,
+                body,
+                reply,
+            }) => {
+                let mut v2 = V2Runtime {
+                    storage: &mut storage,
+                    bus: &mut bus,
+                    clock: &clock,
+                    pki_dir: &pki_dir,
+                    sync_cfg: &mut sync_cfg,
+                    mtls_srv: &mut mtls_srv,
+                    srv_fp: &mut srv_fp,
+                    tx_core: &tx_core,
+                    pause_state: &pause_state,
+                    wallpaper_privacy: wp_cfg.privacy_hidden,
+                    browser_seen,
+                    lecture_seen,
+                };
+                let resp = handle_sync_http(&method, &path, peer.as_ref(), &body, &mut v2);
+                let _ = reply.send(resp);
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
 
         let now_utc = clock.now_utc_ms();
+        let now_sec = now_utc / 1000;
+        let _ = automation::tick_on(storage.connection_mut(), now_sec);
+        let focus_feat_on = automation::state_on(storage.connection())
+            .map(|s| s.focus_control_feature_enabled)
+            .unwrap_or(false);
+        if focus_feat_on
+            && let Ok(Some(cmd)) = automation::pending_on(storage.connection_mut(), now_sec)
+            && cmd.action == "notification.show"
+        {
+            show_tray_balloon(
+                "LifeOS Gentle Nudge",
+                "You appear off-plan for this study session.",
+            );
+            let _ = automation::ack_on(storage.connection_mut(), &cmd.id, "shown", now_sec);
+        }
 
         if let Some(_drift) = jump_detector.check_jump(&clock) {
             logger.log(now_utc, "clock jump detected; rotating open generations");
@@ -1578,6 +2335,9 @@ fn main() {
         }
     }
 
+    if let Some(srv) = mtls_srv.take() {
+        srv.stop();
+    }
     pipe_server.stop();
     request_message_loop_stop();
     let _ = msg_thread.join();

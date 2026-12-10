@@ -18,7 +18,8 @@ pub mod algebra;
 
 const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_v1_plans_and_rules.sql");
-const SCHEMA_VERSION: i32 = 2;
+const MIGRATION_003: &str = include_str!("../migrations/003_v2_sync_and_automation.sql");
+const SCHEMA_VERSION: i32 = 3;
 
 pub struct Storage {
     conn: Connection,
@@ -69,6 +70,10 @@ impl Storage {
 
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+
+    pub fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
     }
 
     pub fn sqlite_version() -> &'static str {
@@ -1588,6 +1593,7 @@ fn apply_migrations(conn: &Connection, db_path: Option<&Path>) -> Result<(), Ing
         0 => {
             conn.execute_batch(MIGRATION_001).map_err(map_sqlite_err)?;
             conn.execute_batch(MIGRATION_002).map_err(map_sqlite_err)?;
+            conn.execute_batch(MIGRATION_003).map_err(map_sqlite_err)?;
             let post_ver: i32 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .map_err(map_sqlite_err)?;
@@ -1604,12 +1610,29 @@ fn apply_migrations(conn: &Connection, db_path: Option<&Path>) -> Result<(), Ing
                 backup_before_migration(conn, path, 1)?;
             }
             conn.execute_batch(MIGRATION_002).map_err(map_sqlite_err)?;
+            conn.execute_batch(MIGRATION_003).map_err(map_sqlite_err)?;
             let post_ver: i32 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .map_err(map_sqlite_err)?;
             if post_ver != SCHEMA_VERSION {
                 return Err(IngestError::Storage(format!(
-                    "expected user_version {} after v1->v2 migration, got {}",
+                    "expected user_version {} after v1->v3 migration, got {}",
+                    SCHEMA_VERSION, post_ver
+                )));
+            }
+            Ok(())
+        }
+        2 => {
+            if let Some(path) = db_path {
+                backup_before_migration(conn, path, 2)?;
+            }
+            conn.execute_batch(MIGRATION_003).map_err(map_sqlite_err)?;
+            let post_ver: i32 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .map_err(map_sqlite_err)?;
+            if post_ver != SCHEMA_VERSION {
+                return Err(IngestError::Storage(format!(
+                    "expected user_version {} after v2->v3 migration, got {}",
                     SCHEMA_VERSION, post_ver
                 )));
             }

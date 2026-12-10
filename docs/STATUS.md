@@ -1,7 +1,7 @@
 # LifeOS Implementation Status
 
 **Last updated:** 2026-12-10  
-**Scope completed:** V0 (`M0`–`M2` vertical slice) + V1 (`M3`–`M5` study operating layer: classifier, analytics, snapshots, Chromium native host, tray & pure-Rust PNG wallpaper; interactive manual checks in `docs/tests/windows-manual-checklist.md` & `docs/tests/v1-manual-checklist.md` open; `M5-06` dashboard deferred per ADR-0022).  
+**Scope completed:** V0 (`M0`–`M2`), V1 (`M3`–`M5`), and V2 (`M6`–`M8` software stack: TLS 1.3 mTLS sync, QR pairing, declarative automation & outbox, Phase 7/8 parity, Android reference contract, per-user install/uninstall). Physical hardware pilot, external repo hooks, and multi-day soaks remain open in `docs/tests/*-manual-checklist.md`; `M5-06`, `M6-10`, and `M8-06` are deferred.  
 Only tasks proven by automated tests or direct native verification are marked `Done`.
 
 ## M0 — Bootstrap, contracts and baseline
@@ -80,41 +80,41 @@ Only tasks proven by automated tests or direct native verification are marked `D
 | M5-06 | P1 | Deferred | Separate Tauri/WebView2 dashboard deferred per `docs/adr/0022-v1-dashboard-deferred-and-pure-rust-renderer.md`; tray/wallpaper/CLI deliver V1 core controls. |
 | M5-07 | P0 | Partial | 66 Phase 9 parity checks, release build & `docs/measurements/v1-smoke.md` passed; interactive desktop checklist open in `docs/tests/v1-manual-checklist.md`. |
 
-## M6 — Secure Android history, read-only (Not started — deferred to V2)
+## M6 — Secure Android history, read-only
 
-| ID | Priority | Status | Deliverable |
+| ID | Priority | Status | Evidence / Notes |
 |---|---|---|---|
-| M6-01 | P0 | Not started | Confirm actual mobile/Windows security and transport threat model |
-| M6-02 | P0 | Not started | Dedicated mTLS server and device registry |
-| M6-03 | P0 | Not started | QR pairing and secure key lifecycle |
-| M6-04 | P0 | Not started | Ordered mobile sync endpoint and receipt cursor |
-| M6-05 | P0 | Not started | ArrestMe LifeOS opt-in settings and isolated Room queue |
-| M6-06 | P0 | Not started | Authorized best-effort Android usage collector |
-| M6-07 | P0 | Not started | Offline replay and recovery, clock quality |
-| M6-08 | P0 | Not started | Cross-device analytics and device status |
-| M6-09 | P0 | Not started | Read-only mobile release gate |
-| M6-10 | P2 | Not started | Optional remote route via Tailscale |
+| M6-01 | P0 | Done | `docs/threat-model.md` & `docs/adr/0023-v2-mtls-sync-and-focus-safety-gate.md`: Win10 22H2 EOL private-bind fence, mTLS trust boundary, DPAPI key storage, Android scope limits. |
+| M6-02 | P0 | Done | `crates/lifeos-sync/src/tls.rs`: TLS 1.3-only `MtlsServerHandle`, client cert + scoped grant check per route, `0.0.0.0`/public IP rejection, immediate live socket close on revoke (Phase 8 checks 53–59 & smoke). |
+| M6-03 | P0 | Done | `lifeos-sync::protocol::PairingGate` + `pki::CertAuthority` (ECDSA P-256) + DPAPI private key protection; Phase 8 checks 60–67 & `lifeos pair` CLI smoke. |
+| M6-04 | P0 | Done | `lifeos-sync::protocol::ingest_op_on` + `/v1/sync/op`: ordered per-epoch open/batch/close, exact `SyncAck`, `origin="backfill"`, historical events blocked from automation (Phase 8 checks 01–35). |
+| M6-05 | P0 | Partial | `integrations/android/{SyncContract.kt, LifeOsOutboxStore.kt}` + `PhoneSpool` SQLite queue + Phase 8 tests done; external `ArrestMe-Project` repo left untouched until physical pilot. |
+| M6-06 | P0 | Partial | `integrations/android/UsageStatsCollector.kt` reference collector + `pkg:` / explicit gap validation in `SyncCore` done; device AppOps/MIUI runtime testing open in `docs/tests/v2-manual-checklist.md`. |
+| M6-07 | P0 | Done | `PhoneSpool` durable FIFO, exact ACK pruning, epoch tombstone on revoke/purge, and NTP-style `clock_quality` verified in Phase 8 checks 18–35. |
+| M6-08 | P0 | Done | Cross-device `device_sync_status` + `build_daily_snapshot` reporting distinct `health.android`, `phone_actual`, and `phone_confirmed_fresh` fields. |
+| M6-09 | P0 | Partial | All 67 Phase 8 parity checks, real TLS 1.3 mTLS suite, and V2 native smoke passed (`docs/measurements/v2-smoke.md`); physical Redmi Note 10S pairing & 7-day read-only pilot open. |
+| M6-10 | P2 | Deferred | `is_allowed_private_bind` already allows Tailscale CGNAT (`100.64.0.0/10`) with identical mTLS/grants; multi-network Tailscale ACL validation deferred (optional P2). |
 
-## M7 — Automation & managed focus (Not started — deferred to V2)
+## M7 — Automation & managed focus
 
-| ID | Priority | Status | Deliverable |
+| ID | Priority | Status | Evidence / Notes |
 |---|---|---|---|
-| M7-01 | P0 | Not started | Typed declarative rule engine and consent revisions |
-| M7-02 | P0 | Not started | Durable decision and action outbox |
-| M7-03 | P1 | Not started | Gentle local notifications and task suggestion |
-| M7-04 | P0 | Not started | Shared explicit focus intent and local stop |
-| M7-05 | P0 | Not started | Nonce-bound command transport and live status |
-| M7-06 | P0 | Not started | Implement distinct LifeOS Android lease adapter |
-| M7-07 | P0 | Not started | Native safety/fault gate before enabling focus |
-| M7-08 | P1 | Not started | Automation/device dashboard and owner pilot |
+| M7-01 | P0 | Done | `lifeos-core::automation` (`AutomationRuleConfig`, `consent_on`): disabled by default, allowlisted triggers/actions, rejects score enforcement & raw scripts (Phase 7 parity + smoke). |
+| M7-02 | P0 | Done | Migration 3 `automation_outbox` + `automation_event_receipts` + SHA-256 deterministic idempotency + bounded retries (`MAX_OUTBOX_TRIES=3`) verified in Phase 7 parity checks. |
+| M7-03 | P1 | Done | `TrayIcon::show_balloon` (`NIF_INFO | NIIF_NOSOUND`) + sustained/high-confidence/cooldown/cap/quiet-hours gating verified in Phase 7 checks 27–32, 42–43. |
+| M7-04 | P0 | Done | `focus.start` / `focus.stop` / `automation.revoke` in `lifeos-core::automation` + `lifeos focus` CLI verified in Phase 7 checks 14–15, 21, 24–25 & smoke. |
+| M7-05 | P0 | Done | `LeaseGate` monotonic RTT/nonce bounds + `/v1/focus/poll` & `/v1/focus/ack` endpoints verified in Phase 8 lease checks 36–52. |
+| M7-06 | P0 | Partial | `integrations/android/LifeOsLeaseAdapter.kt` isolated contract implemented & feature-flagged OFF by default; external `ArrestMe-Project` wiring deferred to physical pilot. |
+| M7-07 | P0 | Partial | All 45 Phase 7 checks + 17 Phase 8 lease checks pass; physical Redmi Note 10S Doze/reboot/emergency-stop verification open in `docs/tests/v2-manual-checklist.md`. |
+| M7-08 | P1 | Partial | `lifeos automation` / `focus` / `sync` CLI controls & dry-run implemented; Tauri/WebView2 dashboard deferred per ADR-0022; owner pilot open. |
 
-## M8 — Hardening and pilot (Not started — deferred to V2)
+## M8 — Hardening and pilot
 
-| ID | Priority | Status | Deliverable |
+| ID | Priority | Status | Evidence / Notes |
 |---|---|---|---|
-| M8-01 | P0 | Not started | Per-user install/update/uninstall strategy |
-| M8-02 | P0 | Not started | End-to-end regression and threat testing |
-| M8-03 | P0 | Not started | Measure actual hardware acceptance |
-| M8-04 | P0 | Not started | Release safety decision |
-| M8-05 | P0 | Not started | User pilot, correction review and stable v2 handoff |
-| M8-06 | P2 | Not started | Evaluate future SCM and encrypted mailbox needs |
+| M8-01 | P0 | Done | `scripts/install-user.ps1`, `scripts/uninstall-user.ps1`, `lifeos uninstall-registration`, `docs/packaging-and-uninstall.md`, plus automatic `.pre_v1.bak` & `.pre_v2.bak` backups. |
+| M8-02 | P0 | Done | Full workspace regression & security verification: `fmt`, `clippy --all-targets -- -D warnings`, Phase 4 (22) + Phase 5 (42) + Phase 6 (41) + Phase 7 (45) + Phase 8 (67) + Phase 9 (66) + native V1/V2 smoke. |
+| M8-03 | P0 | Partial | Release baseline measured in `docs/measurements/v2-smoke.md` (`WorkingSet64=12.55 MiB`, `PrivateMemorySize64=3.39 MiB`, `Handles=160`); 30m idle / lock-sleep / 24h+7d soak open in checklists. |
+| M8-04 | P0 | Done | Remote phone focus control explicitly gated OFF by default (`focus_control_feature_enabled = 0`) until physical Redmi Note 10S safety gate is verified (ADR-0023). |
+| M8-05 | P0 | Partial | Documentation, threat model, ADRs (`0000`–`0023`), packaging scripts, and smoke baselines complete; 7-day owner pilot & mapping review open for user execution. |
+| M8-06 | P2 | Deferred | Separate SCM/encrypted mailbox not needed for current per-user local core and private-LAN opt-in sync. |

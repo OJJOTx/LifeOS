@@ -111,6 +111,28 @@ enum Commands {
         #[command(subcommand)]
         action: NativeHostAction,
     },
+    /// Manage opt-in private-LAN mTLS Android sync server
+    Sync {
+        #[command(subcommand)]
+        action: SyncAction,
+    },
+    /// Manage one-use QR pairing invitations
+    Pair {
+        #[command(subcommand)]
+        action: PairAction,
+    },
+    /// Inspect and consent to local automation rules & outbox
+    Automation {
+        #[command(subcommand)]
+        action: AutomationAction,
+    },
+    /// Manage explicit focus sessions and phone lease safety gate
+    Focus {
+        #[command(subcommand)]
+        action: FocusAction,
+    },
+    /// Remove OS autostart and browser native-host registrations (preserves database)
+    UninstallRegistration,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -288,6 +310,82 @@ enum NativeHostAction {
     },
 }
 
+#[derive(Subcommand)]
+enum SyncAction {
+    Status,
+    Enable {
+        #[arg(long, value_name = "IP:PORT")]
+        bind: String,
+    },
+    Disable,
+    Devices,
+    Revoke {
+        peer_id: Uuid,
+        #[arg(long)]
+        purge: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PairAction {
+    Create,
+    List,
+    Approve {
+        invite_id: String,
+        #[arg(long)]
+        fingerprint: String,
+        #[arg(long = "scope")]
+        scopes: Vec<String>,
+    },
+    Cancel {
+        invite_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AutomationAction {
+    Status,
+    Consent,
+    Revoke,
+    Outbox,
+    DryRun {
+        #[arg(long)]
+        event_type: String,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        confidence: Option<String>,
+        #[arg(long)]
+        sustained_seconds: Option<i64>,
+        #[arg(long)]
+        quiet: bool,
+        #[arg(long)]
+        private: bool,
+        #[arg(long)]
+        conflict: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum FocusAction {
+    Status,
+    Start {
+        session_id: String,
+        #[arg(long, default_value_t = 25)]
+        duration_min: i64,
+        #[arg(long)]
+        lecture_id: Option<String>,
+    },
+    Stop {
+        session_id: String,
+    },
+    EnableRemoteControl {
+        #[arg(long)]
+        i_verified_device_safety: bool,
+    },
+    DisableRemoteControl,
+}
+
 fn main() {
     let cli = Cli::parse();
     let code = run(cli);
@@ -299,6 +397,7 @@ fn run(cli: Cli) -> i32 {
         Commands::Start => cmd_start(),
         Commands::Autostart { action } => cmd_autostart(action),
         Commands::NativeHost { action } => cmd_native_host(action),
+        Commands::UninstallRegistration => cmd_uninstall_registration(),
         other => {
             let sid = match current_user_sid_string() {
                 Ok(s) => s,
@@ -612,7 +711,109 @@ fn run(cli: Cli) -> i32 {
                         print_response,
                     ),
                 },
-                Commands::Start | Commands::Autostart { .. } | Commands::NativeHost { .. } => {
+                Commands::Sync { action } => match action {
+                    SyncAction::Status => rpc(&sid, Request::SyncStatus, print_response),
+                    SyncAction::Enable { bind } => rpc(
+                        &sid,
+                        Request::SyncEnable { bind_addr: bind },
+                        print_response,
+                    ),
+                    SyncAction::Disable => rpc(&sid, Request::SyncDisable, print_response),
+                    SyncAction::Devices => rpc(&sid, Request::SyncDevices, print_response),
+                    SyncAction::Revoke { peer_id, purge } => {
+                        rpc(&sid, Request::SyncRevoke { peer_id, purge }, print_response)
+                    }
+                },
+                Commands::Pair { action } => match action {
+                    PairAction::Create => rpc(&sid, Request::PairCreate, print_response),
+                    PairAction::List => rpc(&sid, Request::PairList, print_response),
+                    PairAction::Approve {
+                        invite_id,
+                        fingerprint,
+                        scopes,
+                    } => rpc(
+                        &sid,
+                        Request::PairApprove {
+                            invite_id,
+                            csr_fingerprint: fingerprint,
+                            scopes,
+                        },
+                        print_response,
+                    ),
+                    PairAction::Cancel { invite_id } => {
+                        rpc(&sid, Request::PairCancel { invite_id }, print_response)
+                    }
+                },
+                Commands::Automation { action } => match action {
+                    AutomationAction::Status => {
+                        rpc(&sid, Request::AutomationStatus, print_response)
+                    }
+                    AutomationAction::Consent => {
+                        rpc(&sid, Request::AutomationConsent, print_response)
+                    }
+                    AutomationAction::Revoke => {
+                        rpc(&sid, Request::AutomationRevoke, print_response)
+                    }
+                    AutomationAction::Outbox => {
+                        rpc(&sid, Request::AutomationOutbox, print_response)
+                    }
+                    AutomationAction::DryRun {
+                        event_type,
+                        session_id,
+                        confidence,
+                        sustained_seconds,
+                        quiet,
+                        private,
+                        conflict,
+                    } => rpc(
+                        &sid,
+                        Request::AutomationDryRun {
+                            event_type,
+                            session_id,
+                            confidence,
+                            sustained_seconds,
+                            quiet,
+                            private,
+                            conflict,
+                        },
+                        print_response,
+                    ),
+                },
+                Commands::Focus { action } => match action {
+                    FocusAction::Status => rpc(&sid, Request::AutomationStatus, print_response),
+                    FocusAction::Start {
+                        session_id,
+                        duration_min,
+                        lecture_id,
+                    } => rpc(
+                        &sid,
+                        Request::FocusStart {
+                            session_id,
+                            duration_sec: duration_min * 60,
+                            lecture_id,
+                        },
+                        print_response,
+                    ),
+                    FocusAction::Stop { session_id } => {
+                        rpc(&sid, Request::FocusStop { session_id }, print_response)
+                    }
+                    FocusAction::EnableRemoteControl {
+                        i_verified_device_safety,
+                    } => rpc(
+                        &sid,
+                        Request::FocusEnableRemoteControl {
+                            ack_safety_gate: i_verified_device_safety,
+                        },
+                        print_response,
+                    ),
+                    FocusAction::DisableRemoteControl => {
+                        rpc(&sid, Request::FocusDisableRemoteControl, print_response)
+                    }
+                },
+                Commands::Start
+                | Commands::Autostart { .. }
+                | Commands::NativeHost { .. }
+                | Commands::UninstallRegistration => {
                     unreachable!()
                 }
             }
@@ -778,6 +979,101 @@ fn print_response(resp: Response) {
         } => {
             println!("wallpaper preview rendered to {path} ({width}x{height})");
         }
+        Response::SyncStatus(s) => {
+            println!(
+                "sync enabled={} bind_addr={} server_fingerprint={} active_devices={} focus_control_feature_enabled={}",
+                s.enabled,
+                s.bind_addr.as_deref().unwrap_or("-"),
+                s.server_fingerprint.as_deref().unwrap_or("-"),
+                s.active_devices,
+                s.focus_control_feature_enabled
+            );
+        }
+        Response::SyncDevices { devices } => {
+            if devices.is_empty() {
+                println!("(no paired devices)");
+            } else {
+                for d in devices {
+                    println!(
+                        "device {} ({}) active={} rev={} cursor={} scopes={:?} phone_actual={} fresh={}",
+                        d.peer_id,
+                        d.label,
+                        d.active,
+                        d.revision,
+                        d.cursor,
+                        d.scopes,
+                        d.phone_actual,
+                        d.phone_confirmed_fresh
+                    );
+                }
+            }
+        }
+        Response::PairInvite(inv) => {
+            println!(
+                "invite {} state={} expires_utc_ms={} token={} server_fingerprint={}",
+                inv.invite_id,
+                inv.state,
+                inv.expires_utc_ms,
+                inv.token.as_deref().unwrap_or("-"),
+                inv.server_fingerprint.as_deref().unwrap_or("-")
+            );
+        }
+        Response::PairInvites { invites } => {
+            if invites.is_empty() {
+                println!("(no pairing invites)");
+            } else {
+                for inv in invites {
+                    println!(
+                        "invite {} state={} attempts={} expires_utc_ms={} csr={} scopes={:?}",
+                        inv.invite_id,
+                        inv.state,
+                        inv.attempts,
+                        inv.expires_utc_ms,
+                        inv.csr_fingerprint.as_deref().unwrap_or("-"),
+                        inv.scopes
+                    );
+                }
+            }
+        }
+        Response::AutomationStatus(a) => {
+            println!(
+                "automation consent={} halted={} policy_gen={} focus_session={} focus_rev={} focus_until={:?} notice_count={} focus_control_feature_enabled={} pending_outbox={}",
+                a.consent,
+                a.halted,
+                a.policy_generation,
+                a.focus_session.as_deref().unwrap_or("-"),
+                a.focus_revision,
+                a.focus_until,
+                a.notice_count,
+                a.focus_control_feature_enabled,
+                a.pending_outbox
+            );
+        }
+        Response::AutomationOutbox { rows } => {
+            if rows.is_empty() {
+                println!("(automation outbox empty)");
+            } else {
+                for r in rows {
+                    println!(
+                        "outbox {} action={} session={} rev={} gen={} status={} attempts={} expires={}",
+                        r.id,
+                        r.action,
+                        r.session_id,
+                        r.revision,
+                        r.generation,
+                        r.status,
+                        r.attempts,
+                        r.expires
+                    );
+                }
+            }
+        }
+        Response::AutomationDryRun(d) => {
+            println!(
+                "dry_run would_fire={} reason={} actions={:?}",
+                d.would_fire, d.reason, d.actions
+            );
+        }
         Response::Timeline(_) | Response::Snapshot(_) => {}
         Response::Error { code, message } => {
             eprintln!("error [{code}]: {message}");
@@ -938,6 +1234,31 @@ fn sibling_exe(base: &str) -> Result<PathBuf, String> {
         base.to_string()
     };
     Ok(cur.parent().ok_or("no exe parent")?.join(name))
+}
+
+fn cmd_uninstall_registration() -> i32 {
+    let _ = cmd_autostart(AutostartAction::Disable);
+    for reg_key in [
+        r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.lifeos.native_host",
+        r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.lifeos.native_host",
+    ] {
+        let _ = Command::new("reg").args(["delete", reg_key, "/f"]).output();
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("LifeOS");
+    for fname in [
+        "com.lifeos.native_host.chrome.json",
+        "com.lifeos.native_host.edge.json",
+    ] {
+        let _ = std::fs::remove_file(base.join(fname));
+    }
+    println!(
+        "removed OS autostart and browser native-host registrations; database preserved in {}",
+        base.display()
+    );
+    0
 }
 
 fn cmd_native_host(action: NativeHostAction) -> i32 {

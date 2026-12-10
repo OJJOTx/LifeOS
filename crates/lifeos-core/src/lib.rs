@@ -8,6 +8,7 @@ use lifeos_storage::Storage;
 use uuid::Uuid;
 
 pub mod analytics;
+pub mod automation;
 pub mod bus;
 pub mod context;
 
