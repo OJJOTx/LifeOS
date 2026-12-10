@@ -12,7 +12,9 @@ use windows_sys::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
-use windows_sys::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState};
+use windows_sys::Win32::UI::Shell::{
+    QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+};
 use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
 
 use crate::model::{Monitor, WallpaperAdapter};
@@ -260,5 +262,8 @@ pub fn is_fullscreen_suppressed() -> bool {
     if hr < 0 {
         return false;
     }
-    state != QUNS_ACCEPTS_NOTIFICATIONS
+    matches!(
+        state,
+        QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
+    )
 }

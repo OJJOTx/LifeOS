@@ -1021,7 +1021,7 @@ fn build_daily_snapshot(
     let active_phone = devices.iter().find(|d| d.active);
     let auto_state = automation::state_on(storage.connection()).ok();
     let focus_state = match auto_state.as_ref().and_then(|s| s.focus_session.as_ref()) {
-        Some(_) => "focus".to_string(),
+        Some(_) => "active".to_string(),
         None => "idle".to_string(),
     };
     let phone_actual = active_phone
@@ -1110,40 +1110,38 @@ fn refresh_native_wallpapers(
     gate: &mut RefreshGate,
     mono_ms: i64,
     dir: &Path,
-) {
+    forced: bool,
+) -> Result<String, String> {
     if !cfg.enabled {
-        return;
+        return Ok("disabled".to_string());
     }
-    let Ok(view) = project(snap, cfg.allow_aliases, cfg.show_score) else {
-        return;
-    };
+    let view = project(snap, cfg.allow_aliases, cfg.show_score).map_err(|e| e.to_string())?;
     gate.suppressed = is_fullscreen_suppressed();
-    let Ok(com) = ComDesktopWallpaper::open() else {
-        return;
-    };
-    let Ok(monitors) = com.enumerate_monitors() else {
-        return;
-    };
-    let Some((mon_id, mon_geo)) = monitors.into_iter().next() else {
-        return;
-    };
+    let com = ComDesktopWallpaper::open()?;
+    let monitors = com.enumerate_monitors()?;
+    let (mon_id, mon_geo) = monitors
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no active display monitors found".to_string())?;
     let layout_key = format!(
         "{}x{}:{}",
         mon_geo.width,
         mon_geo.height,
         cfg.theme.as_str()
     );
-    let (should, hash) = gate.decision(&view, &layout_key, mono_ms, false);
+    let (should, hash) = gate.decision(&view, &layout_key, mono_ms, forced);
     if !should {
-        return;
+        return Ok("skipped (unchanged or rate-limited)".to_string());
     }
 
-    let mut existing = storage.list_wallpaper_ownership().unwrap_or_default();
+    let mut existing = storage
+        .list_wallpaper_ownership()
+        .map_err(|e| e.to_string())?;
     let mut ownership = WallpaperOwnership::new(com);
     if existing.is_empty() {
-        if ownership.enable(&[mon_id.as_str()], true).is_err() {
-            return;
-        }
+        ownership
+            .enable(&[mon_id.as_str()], true)
+            .map_err(|e| e.to_string())?;
     } else {
         ownership.enabled = true;
         for rec in existing.drain(..) {
@@ -1158,17 +1156,23 @@ fn refresh_native_wallpapers(
         }
     }
 
-    let out_png = dir.join("wallpaper").join("current.png");
-    let Ok(img) = render(&view, &mon_geo, cfg.theme) else {
-        return;
+    // Alternate output path between two files so Explorer/IDesktopWallpaper
+    // always detects a new path and repaints cleanly instead of serving stale cache.
+    let last_path = ownership
+        .monitors
+        .get(&mon_id)
+        .and_then(|st| st.last.as_deref())
+        .unwrap_or("");
+    let file_name = if last_path.ends_with("frame_a.png") {
+        "frame_b.png"
+    } else {
+        "frame_a.png"
     };
-    if atomic_png(&img, &out_png).is_err() {
-        return;
-    }
+    let out_png = dir.join("wallpaper").join(file_name);
+    let img = render(&view, &mon_geo, cfg.theme).map_err(|e| e.to_string())?;
+    atomic_png(&img, &out_png).map_err(|e| format!("write wallpaper png: {e}"))?;
     let out_str = out_png.to_string_lossy().into_owned();
-    if ownership.apply(&mon_id, &out_str) == ApplyOutcome::Applied {
-        gate.committed(&view, hash, mono_ms);
-    }
+    let outcome = ownership.apply(&mon_id, &out_str);
 
     for (mid, st) in &ownership.monitors {
         let _ = storage.upsert_wallpaper_ownership(&WallpaperOwnershipRecord {
@@ -1178,6 +1182,22 @@ fn refresh_native_wallpapers(
             owned: st.owned,
             updated_utc_ms: snap.as_of_ms,
         });
+    }
+
+    match outcome {
+        ApplyOutcome::Applied => {
+            gate.committed(&view, hash, mono_ms);
+            Ok(format!("applied {file_name}"))
+        }
+        ApplyOutcome::ExternalChange => Err(
+            "external wallpaper change detected; relinquished ownership (run wallpaper disable then enable to retake)"
+                .to_string(),
+        ),
+        ApplyOutcome::Failed => Err("IDesktopWallpaper::SetWallpaper failed".to_string()),
+        ApplyOutcome::Uncertain => {
+            Err("wallpaper readback mismatch after SetWallpaper".to_string())
+        }
+        ApplyOutcome::Disabled => Err("wallpaper ownership disabled".to_string()),
     }
 }
 
@@ -1596,6 +1616,35 @@ fn main() {
                         now,
                         &format!("tray: wallpaper privacy={}", wp_cfg.privacy_hidden),
                     );
+                    if wp_cfg.enabled
+                        && let Ok(snap) = build_daily_snapshot(
+                            &storage,
+                            &mut bus,
+                            None,
+                            now,
+                            SnapshotRuntime {
+                                paused: pause_state.paused,
+                                wallpaper_privacy: wp_cfg.privacy_hidden,
+                                browser_seen,
+                                lecture_seen,
+                            },
+                        )
+                    {
+                        #[cfg(windows)]
+                        if let Err(e) = refresh_native_wallpapers(
+                            &mut storage,
+                            &wp_cfg,
+                            &snap,
+                            &mut wp_gate,
+                            clock.mono_ms(),
+                            &dir,
+                            true,
+                        ) {
+                            logger.log(now, &format!("tray wallpaper refresh error: {e}"));
+                        }
+                        #[cfg(not(windows))]
+                        let _ = snap;
+                    }
                 }
                 NativeEvent::TrayQuit => {
                     logger.log(clock.now_utc_ms(), "tray: quit requested");
@@ -2110,12 +2159,12 @@ fn main() {
                     show_score,
                 } => {
                     let now = clock.now_utc_ms();
+                    let prev_cfg = wp_cfg.clone();
                     wp_cfg.enabled = true;
                     wp_cfg.theme = theme;
                     wp_cfg.allow_aliases = allow_aliases;
                     wp_cfg.show_score = show_score;
-                    save_wallpaper_config(&mut storage, &wp_cfg, now);
-                    if let Ok(snap) = build_daily_snapshot(
+                    let resp = match build_daily_snapshot(
                         &storage,
                         &mut bus,
                         None,
@@ -2127,26 +2176,61 @@ fn main() {
                             lecture_seen,
                         },
                     ) {
-                        #[cfg(windows)]
-                        refresh_native_wallpapers(
-                            &mut storage,
-                            &wp_cfg,
-                            &snap,
-                            &mut wp_gate,
-                            clock.mono_ms(),
-                            &dir,
-                        );
-                        #[cfg(not(windows))]
-                        let _ = snap;
-                    }
-                    let _ = reply.send(Response::Ack {
-                        ok: true,
-                        message: "wallpaper enabled".to_string(),
-                    });
+                        Err(e) => {
+                            wp_cfg = prev_cfg;
+                            logger.log(now, &format!("wallpaper enable snapshot error: {e}"));
+                            Response::Error {
+                                code: "WALLPAPER_APPLY_ERROR".to_string(),
+                                message: e,
+                            }
+                        }
+                        Ok(snap) => {
+                            #[cfg(windows)]
+                            {
+                                match refresh_native_wallpapers(
+                                    &mut storage,
+                                    &wp_cfg,
+                                    &snap,
+                                    &mut wp_gate,
+                                    clock.mono_ms(),
+                                    &dir,
+                                    true,
+                                ) {
+                                    Ok(msg) => {
+                                        save_wallpaper_config(&mut storage, &wp_cfg, now);
+                                        Response::Ack {
+                                            ok: true,
+                                            message: format!("wallpaper enabled ({msg})"),
+                                        }
+                                    }
+                                    Err(e) => {
+                                        wp_cfg = prev_cfg;
+                                        save_wallpaper_config(&mut storage, &wp_cfg, now);
+                                        logger.log(now, &format!("wallpaper enable error: {e}"));
+                                        Response::Error {
+                                            code: "WALLPAPER_APPLY_ERROR".to_string(),
+                                            message: e,
+                                        }
+                                    }
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let _ = snap;
+                                save_wallpaper_config(&mut storage, &wp_cfg, now);
+                                Response::Ack {
+                                    ok: true,
+                                    message: "wallpaper enabled".to_string(),
+                                }
+                            }
+                        }
+                    };
+                    let _ = reply.send(resp);
                 }
                 Request::WallpaperDisable => {
                     let now = clock.now_utc_ms();
                     wp_cfg.enabled = false;
+                    wp_gate = RefreshGate::new(MIN_REFRESH_MS);
                     save_wallpaper_config(&mut storage, &wp_cfg, now);
                     disable_native_wallpapers(&mut storage);
                     let _ = reply.send(Response::Ack {
@@ -2158,6 +2242,35 @@ fn main() {
                     let now = clock.now_utc_ms();
                     wp_cfg.privacy_hidden = hidden;
                     save_wallpaper_config(&mut storage, &wp_cfg, now);
+                    if wp_cfg.enabled
+                        && let Ok(snap) = build_daily_snapshot(
+                            &storage,
+                            &mut bus,
+                            None,
+                            now,
+                            SnapshotRuntime {
+                                paused: pause_state.paused,
+                                wallpaper_privacy: wp_cfg.privacy_hidden,
+                                browser_seen,
+                                lecture_seen,
+                            },
+                        )
+                    {
+                        #[cfg(windows)]
+                        if let Err(e) = refresh_native_wallpapers(
+                            &mut storage,
+                            &wp_cfg,
+                            &snap,
+                            &mut wp_gate,
+                            clock.mono_ms(),
+                            &dir,
+                            true,
+                        ) {
+                            logger.log(now, &format!("wallpaper privacy refresh error: {e}"));
+                        }
+                        #[cfg(not(windows))]
+                        let _ = snap;
+                    }
                     let _ = reply.send(Response::Ack {
                         ok: true,
                         message: format!("wallpaper privacy={hidden}"),
@@ -2306,14 +2419,17 @@ fn main() {
                 },
             ) {
                 #[cfg(windows)]
-                refresh_native_wallpapers(
+                if let Err(e) = refresh_native_wallpapers(
                     &mut storage,
                     &wp_cfg,
                     &snap,
                     &mut wp_gate,
                     clock.mono_ms(),
                     &dir,
-                );
+                    false,
+                ) {
+                    logger.log(now_utc, &format!("wallpaper refresh error: {e}"));
+                }
                 #[cfg(not(windows))]
                 let _ = snap;
             }

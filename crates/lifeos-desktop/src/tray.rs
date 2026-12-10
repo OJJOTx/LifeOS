@@ -3,16 +3,17 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDI_APPLICATION, LoadIconW, MF_STRING,
-    RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
-    WM_APP, WM_CONTEXTMENU, WM_RBUTTONUP,
+    PostMessageW, RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_NULL, WM_RBUTTONUP,
 };
 
 pub const WM_TRAY_CALLBACK: u32 = WM_APP + 20;
@@ -102,70 +103,90 @@ impl TrayIcon {
         self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } != 0;
     }
 
-    pub fn handle_message(
-        &mut self,
-        msg: u32,
-        _wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> Option<TrayAction> {
+    pub fn handle_taskbar_created(&mut self, msg: u32) -> bool {
         if self.taskbar_created_msg != 0 && msg == self.taskbar_created_msg {
             self.ensure_registered();
-            return None;
+            return true;
         }
-        if msg == WM_TRAY_CALLBACK {
-            let ev = (lparam as u32) & 0xFFFF;
-            if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
-                return self.show_context_menu();
-            }
+        false
+    }
+}
+
+pub fn is_context_menu_trigger(msg: u32, lparam: LPARAM) -> bool {
+    if msg != WM_TRAY_CALLBACK {
+        return false;
+    }
+    let ev = (lparam as u32) & 0xFFFF;
+    ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU
+}
+
+/// Displays the tray context menu for `hwnd`.
+///
+/// # Safety
+/// `hwnd` must be a valid window handle owned by the current UI thread.
+pub unsafe fn show_context_menu_for_hwnd(hwnd: HWND) -> Option<TrayAction> {
+    static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+    if MENU_OPEN
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return None;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            MENU_OPEN.store(false, Ordering::SeqCst);
         }
-        None
+    }
+    let _guard = Guard;
+
+    // SAFETY: CreatePopupMenu allocates an HMENU destroyed before returning.
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return None;
+    }
+    let l_pause = to_wide_null("Pause 15 minutes");
+    let l_resume = to_wide_null("Resume capture");
+    let l_priv = to_wide_null("Toggle wallpaper privacy");
+    let l_quit = to_wide_null("Quit LifeOS");
+
+    unsafe {
+        AppendMenuW(menu, MF_STRING, CMD_TRAY_PAUSE_15, l_pause.as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_TRAY_RESUME, l_resume.as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_TRAY_TOGGLE_PRIVACY, l_priv.as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_TRAY_QUIT, l_quit.as_ptr());
     }
 
-    fn show_context_menu(&self) -> Option<TrayAction> {
-        // SAFETY: CreatePopupMenu allocates an HMENU destroyed below.
-        let menu = unsafe { CreatePopupMenu() };
-        if menu.is_null() {
-            return None;
-        }
-        let l_pause = to_wide_null("Pause 15 minutes");
-        let l_resume = to_wide_null("Resume capture");
-        let l_priv = to_wide_null("Toggle wallpaper privacy");
-        let l_quit = to_wide_null("Quit LifeOS");
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe {
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+    }
+    // SAFETY: TPM_RETURNCMD returns selected menu ID synchronously.
+    const TPM_RETURNCMD: u32 = 0x0100;
+    let cmd = unsafe {
+        TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            null(),
+        )
+    };
+    // Per Win32 Shell_NotifyIcon popup menu guidance, post WM_NULL so clicking outside dismisses cleanly.
+    unsafe {
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+    }
 
-        unsafe {
-            AppendMenuW(menu, MF_STRING, CMD_TRAY_PAUSE_15, l_pause.as_ptr());
-            AppendMenuW(menu, MF_STRING, CMD_TRAY_RESUME, l_resume.as_ptr());
-            AppendMenuW(menu, MF_STRING, CMD_TRAY_TOGGLE_PRIVACY, l_priv.as_ptr());
-            AppendMenuW(menu, MF_STRING, CMD_TRAY_QUIT, l_quit.as_ptr());
-        }
-
-        let mut pt = POINT { x: 0, y: 0 };
-        unsafe {
-            GetCursorPos(&mut pt);
-            SetForegroundWindow(self.hwnd);
-        }
-        // SAFETY: TPM_RETURNCMD returns selected menu ID synchronously.
-        const TPM_RETURNCMD: u32 = 0x0100;
-        let cmd = unsafe {
-            TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                null(),
-            )
-        };
-        unsafe { DestroyMenu(menu) };
-
-        match cmd as usize {
-            CMD_TRAY_PAUSE_15 => Some(TrayAction::Pause15m),
-            CMD_TRAY_RESUME => Some(TrayAction::Resume),
-            CMD_TRAY_TOGGLE_PRIVACY => Some(TrayAction::TogglePrivacy),
-            CMD_TRAY_QUIT => Some(TrayAction::Quit),
-            _ => None,
-        }
+    match cmd as usize {
+        CMD_TRAY_PAUSE_15 => Some(TrayAction::Pause15m),
+        CMD_TRAY_RESUME => Some(TrayAction::Resume),
+        CMD_TRAY_TOGGLE_PRIVACY => Some(TrayAction::TogglePrivacy),
+        CMD_TRAY_QUIT => Some(TrayAction::Quit),
+        _ => None,
     }
 }
 

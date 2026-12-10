@@ -637,7 +637,9 @@ mod imp {
                     && let Some((title, body)) = guard.take()
                 {
                     TRAY_ICON.with(|cell| {
-                        if let Some(ref tray) = *cell.borrow() {
+                        if let Ok(borrow) = cell.try_borrow()
+                            && let Some(ref tray) = *borrow
+                        {
                             tray.show_balloon(&title, &body);
                         }
                     });
@@ -646,25 +648,36 @@ mod imp {
             }
             WM_DESTROY => {
                 TRAY_ICON.with(|cell| {
-                    let _ = cell.borrow_mut().take();
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        let _ = borrow.take();
+                    }
                 });
                 // SAFETY: PostQuitMessage exits GetMessageW on this thread.
                 unsafe { PostQuitMessage(0) };
                 0
             }
             _ => {
-                let tray_action = TRAY_ICON.with(|cell| {
-                    cell.borrow_mut()
-                        .as_mut()
-                        .and_then(|tray| tray.handle_message(msg, wparam, lparam))
-                });
-                if let Some(action) = tray_action {
-                    match action {
-                        TrayAction::Pause15m => emit_event(NativeEvent::TrayPause15m),
-                        TrayAction::Resume => emit_event(NativeEvent::TrayResume),
-                        TrayAction::TogglePrivacy => emit_event(NativeEvent::TrayTogglePrivacy),
-                        TrayAction::Quit => emit_event(NativeEvent::TrayQuit),
+                if lifeos_desktop::tray::is_context_menu_trigger(msg, lparam) {
+                    // SAFETY: hwnd is our valid hidden window handle on the UI thread.
+                    if let Some(action) =
+                        unsafe { lifeos_desktop::tray::show_context_menu_for_hwnd(hwnd) }
+                    {
+                        match action {
+                            TrayAction::Pause15m => emit_event(NativeEvent::TrayPause15m),
+                            TrayAction::Resume => emit_event(NativeEvent::TrayResume),
+                            TrayAction::TogglePrivacy => emit_event(NativeEvent::TrayTogglePrivacy),
+                            TrayAction::Quit => emit_event(NativeEvent::TrayQuit),
+                        }
                     }
+                    return 0;
+                }
+                let handled = TRAY_ICON.with(|cell| {
+                    cell.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut g| g.as_mut().map(|t| t.handle_taskbar_created(msg)))
+                        .unwrap_or(false)
+                });
+                if handled {
                     return 0;
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
