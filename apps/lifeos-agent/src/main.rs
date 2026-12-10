@@ -1458,7 +1458,9 @@ fn main() {
 
     let mut jump_detector = ClockJumpDetector::new(&clock);
     let mut last_checkpoint = Instant::now();
-    let mut last_wp_refresh = Instant::now();
+    let mut last_wp_refresh = Instant::now()
+        .checked_sub(Duration::from_secs(60))
+        .unwrap_or_else(Instant::now);
     let mut end_session_done: Option<Arc<(Mutex<bool>, Condvar)>> = None;
 
     loop {
@@ -2187,6 +2189,10 @@ fn main() {
                         Ok(snap) => {
                             #[cfg(windows)]
                             {
+                                if !prev_cfg.enabled {
+                                    wp_gate = RefreshGate::new(MIN_REFRESH_MS);
+                                    let _ = storage.clear_wallpaper_ownership();
+                                }
                                 match refresh_native_wallpapers(
                                     &mut storage,
                                     &wp_cfg,
@@ -2205,6 +2211,9 @@ fn main() {
                                     }
                                     Err(e) => {
                                         wp_cfg = prev_cfg;
+                                        if !wp_cfg.enabled {
+                                            let _ = storage.clear_wallpaper_ownership();
+                                        }
                                         save_wallpaper_config(&mut storage, &wp_cfg, now);
                                         logger.log(now, &format!("wallpaper enable error: {e}"));
                                         Response::Error {

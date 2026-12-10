@@ -20,7 +20,7 @@ use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
 use crate::model::{Monitor, WallpaperAdapter};
 
 const CLSID_DESKTOP_WALLPAPER: GUID = GUID::from_u128(0xC2CF3110_460E_4FC1_B9D0_8A1C0C9CC4BD);
-const IID_DESKTOP_WALLPAPER: GUID = GUID::from_u128(0xB92B56A9_8B55_414F_9A8A_5A3C044F9208);
+const IID_DESKTOP_WALLPAPER: GUID = GUID::from_u128(0xB92B56A9_8B55_4E14_9A89_0199BBB6F93B);
 
 #[repr(C)]
 struct IDesktopWallpaperVtbl {
@@ -131,28 +131,12 @@ impl ComDesktopWallpaper {
             let hr_r = unsafe {
                 ((*(*self.ptr).vtbl).get_monitor_rect)(self.ptr.cast(), wide_id.as_ptr(), &mut rect)
             };
-            if hr_r < 0 {
+            if hr_r != 0 || rect.right <= rect.left || rect.bottom <= rect.top {
                 continue;
             }
             let width = (rect.right - rect.left).max(1);
             let height = (rect.bottom - rect.top).max(1);
-            let work_local = work_areas
-                .iter()
-                .find(|(mon_rc, _)| {
-                    mon_rc.left == rect.left
-                        && mon_rc.top == rect.top
-                        && mon_rc.right == rect.right
-                        && mon_rc.bottom == rect.bottom
-                })
-                .map(|(_, work)| {
-                    (
-                        (work.left - rect.left).clamp(0, width),
-                        (work.top - rect.top).clamp(0, height),
-                        (work.right - rect.left).clamp(0, width),
-                        (work.bottom - rect.top).clamp(0, height),
-                    )
-                })
-                .unwrap_or((0, 0, width, (height - 40).max(1)));
+            let work_local = compute_work_local(rect, &work_areas);
 
             out.push((
                 id,
@@ -255,6 +239,52 @@ fn query_display_work_areas() -> Vec<(RECT, RECT)> {
     list
 }
 
+fn compute_work_local(rect: RECT, work_areas: &[(RECT, RECT)]) -> (i32, i32, i32, i32) {
+    let width = (rect.right - rect.left).max(1);
+    let height = (rect.bottom - rect.top).max(1);
+
+    if let Some((_, work)) = work_areas.iter().find(|(mon_rc, _)| {
+        mon_rc.left == rect.left
+            && mon_rc.top == rect.top
+            && mon_rc.right == rect.right
+            && mon_rc.bottom == rect.bottom
+    }) {
+        return (
+            (work.left - rect.left).clamp(0, width),
+            (work.top - rect.top).clamp(0, height),
+            (work.right - rect.left).clamp(0, width),
+            (work.bottom - rect.top).clamp(0, height),
+        );
+    }
+
+    let rect_aspect = width as f64 / height as f64;
+    for (mon_rc, work) in work_areas {
+        let mw = mon_rc.right - mon_rc.left;
+        let mh = mon_rc.bottom - mon_rc.top;
+        if mw <= 0 || mh <= 0 {
+            continue;
+        }
+        let mon_aspect = mw as f64 / mh as f64;
+        if work_areas.len() == 1 || (mon_aspect - rect_aspect).abs() < 0.02 {
+            let sx = width as f64 / mw as f64;
+            let sy = height as f64 / mh as f64;
+            let wl = (((work.left - mon_rc.left) as f64) * sx).round() as i32;
+            let wt = (((work.top - mon_rc.top) as f64) * sy).round() as i32;
+            let wr = (((work.right - mon_rc.left) as f64) * sx).round() as i32;
+            let wb = (((work.bottom - mon_rc.top) as f64) * sy).round() as i32;
+            let wl = wl.clamp(0, width);
+            let wt = wt.clamp(0, height);
+            let wr = wr.clamp(0, width);
+            let wb = wb.clamp(0, height);
+            if wl < wr && wt < wb {
+                return (wl, wt, wr, wb);
+            }
+        }
+    }
+
+    (0, 0, width, (height - 40).max(1))
+}
+
 pub fn is_fullscreen_suppressed() -> bool {
     let mut state = 0i32;
     // SAFETY: SHQueryUserNotificationState writes into valid i32 out pointer.
@@ -266,4 +296,58 @@ pub fn is_fullscreen_suppressed() -> bool {
         state,
         QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn desktop_wallpaper_guids_match_windows_sdk() {
+        assert_eq!(CLSID_DESKTOP_WALLPAPER.data1, 0xC2CF3110);
+        assert_eq!(CLSID_DESKTOP_WALLPAPER.data2, 0x460E);
+        assert_eq!(CLSID_DESKTOP_WALLPAPER.data3, 0x4FC1);
+        assert_eq!(
+            CLSID_DESKTOP_WALLPAPER.data4,
+            [0xB9, 0xD0, 0x8A, 0x1C, 0x0C, 0x9C, 0xC4, 0xBD]
+        );
+
+        assert_eq!(IID_DESKTOP_WALLPAPER.data1, 0xB92B56A9);
+        assert_eq!(IID_DESKTOP_WALLPAPER.data2, 0x8B55);
+        assert_eq!(IID_DESKTOP_WALLPAPER.data3, 0x4E14);
+        assert_eq!(
+            IID_DESKTOP_WALLPAPER.data4,
+            [0x9A, 0x89, 0x01, 0x99, 0xBB, 0xB6, 0xF9, 0x3B]
+        );
+    }
+
+    #[test]
+    fn compute_work_local_handles_exact_scaled_and_fallback() {
+        // Exact rect match
+        let exact = compute_work_local(
+            mk_rect(0, 0, 1920, 1080),
+            &[(mk_rect(0, 0, 1920, 1080), mk_rect(0, 0, 1920, 1020))],
+        );
+        assert_eq!(exact, (0, 0, 1920, 1020));
+
+        // 150% DPI scaling: physical 1920x1080 vs logical 1280x720 work 1280x680
+        let scaled = compute_work_local(
+            mk_rect(0, 0, 1920, 1080),
+            &[(mk_rect(0, 0, 1280, 720), mk_rect(0, 0, 1280, 680))],
+        );
+        assert_eq!(scaled, (0, 0, 1920, 1020));
+
+        // Empty fallback
+        let fallback = compute_work_local(mk_rect(0, 0, 1920, 1080), &[]);
+        assert_eq!(fallback, (0, 0, 1920, 1040));
+    }
 }

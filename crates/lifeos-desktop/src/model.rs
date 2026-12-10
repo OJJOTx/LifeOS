@@ -740,6 +740,17 @@ pub enum RestoreOutcome {
     LeftUnchanged,
 }
 
+fn paths_equal(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
 pub struct WallpaperOwnership<A: WallpaperAdapter> {
     pub adapter: A,
     pub monitors: BTreeMap<String, MonitorOwnership>,
@@ -789,7 +800,7 @@ impl<A: WallpaperAdapter> WallpaperOwnership<A> {
         }
         let current = self.adapter.get_wallpaper(monitor);
         let expected = state.last.as_deref().unwrap_or(&state.original);
-        if current.as_deref() != Some(expected) {
+        if !current.as_deref().is_some_and(|c| paths_equal(c, expected)) {
             state.owned = false;
             return ApplyOutcome::ExternalChange;
         }
@@ -797,7 +808,12 @@ impl<A: WallpaperAdapter> WallpaperOwnership<A> {
             return ApplyOutcome::Failed;
         }
         state.last = Some(path.to_string());
-        if self.adapter.get_wallpaper(monitor).as_deref() != Some(path) {
+        if !self
+            .adapter
+            .get_wallpaper(monitor)
+            .as_deref()
+            .is_some_and(|c| paths_equal(c, path))
+        {
             state.owned = false;
             return ApplyOutcome::Uncertain;
         }
@@ -808,9 +824,12 @@ impl<A: WallpaperAdapter> WallpaperOwnership<A> {
         let mut result = BTreeMap::new();
         for (m, s) in &self.monitors {
             let outcome = if s.owned
-                && s.last.is_some()
-                && self.adapter.get_wallpaper(m).as_deref() == s.last.as_deref()
-            {
+                && s.last.as_deref().is_some_and(|last| {
+                    self.adapter
+                        .get_wallpaper(m)
+                        .as_deref()
+                        .is_some_and(|cur| paths_equal(cur, last))
+                }) {
                 if self.adapter.set_wallpaper(m, &s.original) {
                     RestoreOutcome::Restored
                 } else {
