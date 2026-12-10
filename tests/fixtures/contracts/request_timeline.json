@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "id": 42,
+  "body": {
+    "type": "timeline",
+    "from_utc_ms": 1796889600000,
+    "to_utc_ms": 1796976000000,
+    "kind": "foreground",
+    "limit": 100,
+    "after_interval_id": null
+  }
+}

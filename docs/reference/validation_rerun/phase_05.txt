@@ -1,0 +1,69 @@
+PASS 01 domain + explicit recognized video -> study.lecture
+PASS 02 generic YouTube watch -> media, not study
+PASS 03 YouTube shorts -> entertainment format
+PASS 04 GitHub repository matches approved URT project
+PASS 05 generic GitHub leaves project unknown
+PASS 06 generic ChatGPT not automatically productive
+PASS 07 explicit local ChatGPT project label is honored
+PASS 08 classroom domain category
+PASS 09 credentials, raw path, queries and fragments not exported
+PASS 10 domain spoofing does not match a trusted site
+PASS 11 private and excluded domains produce neutral markers only
+PASS 12 background browser tab cannot overwrite foreground coding
+PASS 13 active tab in unfocused window not attributed
+PASS 14 ambiguous browser profiles abstain
+PASS 15 stale route revision falls back to domain rule
+PASS 16 audible alone cannot prove passive engagement
+PASS 17 mapped browser lecture with visible progress despite AFK
+PASS 18 Student Tracker playback integration supports passive study
+PASS 19 paused lecture not passive study credit
+PASS 20 buffering not passive study credit
+PASS 21 lock takes precedence over playback
+PASS 22 missing power/session data remains unknown
+PASS 23 background or unmatched lecture cannot hijack foreground classification
+PASS 24 authorized shared browser lecture resource binding
+PASS 25 manual category correction does not fabricate attention
+PASS 26 short no-input at unknown initial boundary not assumed active
+PASS 27 equal priority conflicting rules abstain
+PASS 28 distraction candidate only under explicit focus policy, break not penalized
+PASS 29 transient off-plan switch does not satisfy 30s threshold
+PASS 30 unknown purpose not automatically distraction
+PASS 31 two conflicting devices counted once with mixed attribution
+PASS 32 interactive primary with concurrent passive lecture, not double credit
+PASS 33 consistent simultaneous categories merged once
+PASS 34 correction cannot reconstruct private activity
+PASS 35 generation barrier splits sustained off-plan threshold
+PASS 36 query clipping preserves full preceding idle evidence
+PASS 37 estimated foreground weakens certainty of exact rule
+PASS 38 conflicting foreground epochs abstain
+PASS 39 visible generic media still has unknown purpose (not automatically study)
+PASS 40 Chrome data cannot be attributed to Edge foreground
+PASS 41 classifier reads compatible intervals from unchanged Phase 4 SQLite schema
+PASS 42 randomized 100 traces conserve person-level elapsed-time union
+SYNTHETIC 60-MINUTE EXAMPLE (person-level elapsed-minute rows)
+00-20m | study.lecture                  | aligned            | passive_supported
+20-30m | study.lecture                  | aligned            | interactive_evidence
+30-33m | development.resources          | unplanned          | interactive_evidence
+33-37m | mixed                          | conflict           | interactive_evidence
+37-38m | mixed                          | conflict           | interactive_evidence
+38-42m | entertainment.short_form       | off_plan_candidate | interactive_evidence
+42-45m | study.research                 | aligned            | interactive_evidence
+45-50m | unknown                        | not_attributed     | unknown
+50-55m | unknown                        | not_attributed     | unknown
+55-60m | development.coding             | unplanned          | interactive_evidence
+TOTALS
+study.lecture: 30 min
+development.resources: 3 min
+mixed: 5 min
+entertainment.short_form: 4 min
+study.research: 3 min
+unknown: 10 min
+development.coding: 5 min
+ALIGNMENT TOTALS
+aligned: 33 min
+unplanned: 8 min
+conflict: 5 min
+off_plan_candidate: 4 min
+not_attributed: 10 min
+PERFORMANCE: 10,000 alternating synthetic browser slices: 0.125 s; Python/Linux reference only
+All 42 checks passed. no native integration or live-browser test.

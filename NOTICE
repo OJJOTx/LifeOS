@@ -1,0 +1,12 @@
+LifeOS Provenance and Third-Party Notices
+
+This repository contains original implementation work guided by the LifeOS research archive imported under `docs/reference/`.
+
+Architectural Study Provenance:
+- ActivityWatch (https://github.com/ActivityWatch) was studied for architectural concepts (independent event streams, heartbeat merging, AFK/window watcher separation) as documented in `docs/reference/research/LifeOS_Phase_01_ActivityWatch_Research.md`. No source code from ActivityWatch was copied into this repository.
+
+Third-Party Rust Dependencies:
+- Production builds link third-party crates declared in `Cargo.toml` and pinned in `Cargo.lock` (including `rusqlite` with bundled SQLite, `windows-sys`, `serde`, `serde_json`, `uuid`, `sha2`, `thiserror`, `clap`). Refer to `Cargo.lock` and CI `cargo-deny` / `cargo-audit` outputs for exact upstream versions and licenses.
+
+Licensing:
+- Project license is not yet assigned; all rights reserved by the repository owner pending explicit license selection (see `docs/reference/LifeOS_Implementation_Plan.md` §7).

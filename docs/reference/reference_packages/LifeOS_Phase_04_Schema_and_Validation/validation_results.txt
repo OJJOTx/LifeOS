@@ -1,0 +1,35 @@
+Python SQLite 3.53.1 | synthetic test only | OS: Linux
+PASS 01 schema version and foreign keys
+PASS 02 60 ten-second checkpoints compress to one interval
+PASS 03 replay returns duplicate; changed payload rejected
+PASS 04 out-of-order sequence rejected
+PASS 05 noncontiguous append rejected
+PASS 06 privacy gap retained; payload prohibited
+PASS 07 failed multi-span batch rolls back evidence and cursor
+PASS 08 SQL rejects overlap, UTC mismatch, historical shrink and anchor rewrite
+PASS 09 clock jump creates a separate generation, overlapping wall time unioned
+PASS 10 retention preserves durable high-water and prevents historical reinsert
+PASS 11 seek marker is idempotent and adds no playback time
+PASS 12 duplicate marker in different batch rolls back span
+PASS 13 temporal intersection, exclusion and cross-device union
+PASS 14 local-day clipping across midnight
+PASS 15 adjustable AFK threshold from unchanged idle evidence
+PASS 16 disabled device and missing foreign key rejected
+PASS 17 database integrity and foreign keys
+PASS 18 committed sequence and duplicate receipt survive reopen
+BENCHMARK 100,000 intervals, bulk fixture insert 0.594 s (single transaction, not production ingest)
+recent 1-day grouped query: median=0.764 ms, p95=0.812 ms, 20 warm samples
+query plan: SEARCH intervals USING INDEX idx_intervals_stream_end_start (stream_id=? AND end_utc_ms>?); USE TEMP B-TREE FOR GROUP BY
+recent 7-day grouped query: median=5.848 ms, p95=6.059 ms, 20 warm samples
+query plan: SEARCH intervals USING INDEX idx_intervals_stream_end_start (stream_id=? AND end_utc_ms>?); USE TEMP B-TREE FOR GROUP BY
+historical 1-day grouped query: median=3.604 ms, p95=3.814 ms, 20 warm samples
+query plan: SEARCH intervals USING INDEX idx_intervals_stream_end_start (stream_id=? AND end_utc_ms>?); USE TEMP B-TREE FOR GROUP BY
+historical 7-day grouped query: median=8.101 ms, p95=11.571 ms, 20 warm samples
+query plan: SEARCH intervals USING INDEX idx_intervals_stream_end_start (stream_id=? AND end_utc_ms>?); USE TEMP B-TREE FOR GROUP BY
+Main database size after checkpoint: 19,668,992 bytes (fixture + 100k synthetic intervals; not a prediction)
+PASS 19 SQLite online backup and count consistency
+RECEIPT FIXTURE: 60,480 receipt rows (7 days × 3 × 2,880); separate from interval benchmark
+Receipt fixture incremental main database size: 17,387,520 bytes (includes indexes; not a production prediction)
+PASS 20 killed fixture writer before commit: transaction rolled back
+PASS 21 killed fixture writer after commit, before ACK: retry not double-counted
+All 21 checks passed. No production Rust engine or Windows measurement.

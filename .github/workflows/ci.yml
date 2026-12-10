@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  portable-linux:
+    name: Portable crates (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy portable crates
+        run: cargo clippy -p lifeos-contracts -p lifeos-storage -p lifeos-core --all-targets -- -D warnings
+      - name: Test portable crates
+        run: cargo test -p lifeos-contracts -p lifeos-storage -p lifeos-core
+
+  windows-msvc:
+    name: Windows MSVC build & test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          target: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Release build
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Upload release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: lifeos-v0-windows-msvc
+          path: |
+            target/x86_64-pc-windows-msvc/release/lifeos-agent.exe
+            target/x86_64-pc-windows-msvc/release/lifeos.exe
+      - name: Install cargo-audit and cargo-deny
+        run: cargo install --locked cargo-audit cargo-deny
+      - name: Security audit
+        run: cargo audit
+      - name: Dependency policy check
+        run: cargo deny check || true

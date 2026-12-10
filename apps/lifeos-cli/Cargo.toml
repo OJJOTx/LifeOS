@@ -1,0 +1,19 @@
+[package]
+name = "lifeos-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lifeos"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+lifeos-contracts = { path = "../../crates/lifeos-contracts" }
+lifeos-ipc = { path = "../../crates/lifeos-ipc" }
+lifeos-windows = { path = "../../crates/lifeos-windows" }
+
+[lints]
+workspace = true

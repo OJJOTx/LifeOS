@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "note": "Illustrative, user-editable starter rules. Sample project and lecture mappings are synthetic; not assumptions about actual browsing.",
+  "approved_resources": {
+    "youtube_videos": {"BIO_TEST_01": "youtube.course.biochemistry"},
+    "github_repos": {"demo/urt-practice-tool": "github.project.urt", "demo/lifeos": "github.project.lifeos"},
+    "chatgpt_contexts": ["chatgpt.project.lifeos", "chatgpt.study.biochemistry"],
+    "excluded_domains": ["private.example"]
+  },
+  "rules": [
+    {"id":"course-lecture", "priority":100, "domain":"youtube.com","subdomains":true,"route":"youtube.course.biochemistry","category":"study.lecture","project":"biochemistry","confidence":"high"},
+    {"id":"urt-repo", "priority":100, "domain":"github.com","route":"github.project.urt","category":"development.resources","project":"urt-tool","confidence":"high"},
+    {"id":"lifeos-repo", "priority":100, "domain":"github.com","route":"github.project.lifeos","category":"development.resources","project":"lifeos","confidence":"high"},
+    {"id":"ai-lifeos", "priority":100, "domain":"chatgpt.com","route":"chatgpt.project.lifeos","category":"development.project_research","project":"lifeos","confidence":"high"},
+    {"id":"ai-study", "priority":100, "domain":"chatgpt.com","route":"chatgpt.study.biochemistry","category":"study.research","project":"biochemistry","confidence":"high"},
+    {"id":"shorts", "priority":70, "domain":"youtube.com","subdomains":true,"route":"youtube.shorts","category":"entertainment.short_form","confidence":"medium"},
+    {"id":"youtube", "priority":30, "domain":"youtube.com","subdomains":true,"category":"media.video","confidence":"medium"},
+    {"id":"github", "priority":30, "domain":"github.com","category":"development.resources","confidence":"medium"},
+    {"id":"classroom", "priority":40, "domain":"classroom.google.com","category":"study.course_materials","confidence":"medium"},
+    {"id":"learn-ms", "priority":40, "domain":"learn.microsoft.com","category":"development.resources","confidence":"medium"},
+    {"id":"chatgpt", "priority":30, "domain":"chatgpt.com","category":"digital.ai_assistant","confidence":"medium"},
+    {"id":"social", "priority":30, "domain":"facebook.com","subdomains":true,"category":"communication.social","confidence":"medium"},
+    {"id":"editor", "priority":25, "app":"app:vscode","category":"development.coding","confidence":"medium"},
+    {"id":"pdf", "priority":25, "app":"app:pdf","category":"digital.document","confidence":"medium"},
+    {"id":"student", "priority":25, "app":"app:student-tracker","category":"study.course_materials","confidence":"medium"},
+    {"id":"android-game", "priority":25, "app":"android:sample.game","category":"entertainment.gaming","confidence":"medium"},
+    {"id":"android-notes", "priority":25, "app":"android:sample.notes","category":"digital.document","confidence":"medium"}
+  ]
+}

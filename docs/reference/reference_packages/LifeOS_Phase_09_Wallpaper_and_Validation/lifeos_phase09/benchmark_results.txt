@@ -1,0 +1,7 @@
+Synthetic rendering microbenchmark (Linux execution environment; NOT user's Windows laptop).
+Linux-6.18.64-x86_64-with-glibc2.41
+3.12.16
+1366x768: 5 warm render+PNG encode runs, median 40.4 ms, range 37.2–50.9 ms, PNG 62,351 bytes.
+1920x1080: 5 warm render+PNG encode runs, median 56.4 ms, range 55.8–76.3 ms, PNG 96,512 bytes.
+3840x2160: 5 warm render+PNG encode runs, median 166.2 ms, range 162.7–179.2 ms, PNG 220,365 bytes.
+Excludes Windows COM/Shell apply, actual native rendering, file I/O, CPU/RAM/battery and user hardware. No claim of laptop benchmark.

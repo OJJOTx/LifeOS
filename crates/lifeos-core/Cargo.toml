@@ -1,0 +1,16 @@
+[package]
+name = "lifeos-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lifeos-contracts = { path = "../lifeos-contracts" }
+lifeos-storage = { path = "../lifeos-storage" }
+uuid.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+
+[lints]
+workspace = true

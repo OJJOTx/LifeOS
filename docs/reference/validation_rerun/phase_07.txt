@@ -1,0 +1,50 @@
+test_01_default_off (__main__.Checks.test_01_default_off) ... ok
+test_02_start_opt_in (__main__.Checks.test_02_start_opt_in) ... ok
+test_03_idempotent_event (__main__.Checks.test_03_idempotent_event) ... ok
+test_04_conflicting_event (__main__.Checks.test_04_conflicting_event) ... ok
+test_05_source_binding (__main__.Checks.test_05_source_binding) ... ok
+test_06_scope (__main__.Checks.test_06_scope) ... ok
+test_07_replay (__main__.Checks.test_07_replay) ... ok
+test_08_stale (__main__.Checks.test_08_stale) ... ok
+test_09_future_clock (__main__.Checks.test_09_future_clock) ... ok
+test_10_play_not_restriction (__main__.Checks.test_10_play_not_restriction) ... ok
+test_11_pause_not_end (__main__.Checks.test_11_pause_not_end) ... ok
+test_12_verified_linked_end (__main__.Checks.test_12_verified_linked_end) ... ok
+test_13_unlinked_end_ignored (__main__.Checks.test_13_unlinked_end_ignored) ... ok
+test_14_manual_stop_cancels_offline_start (__main__.Checks.test_14_manual_stop_cancels_offline_start) ... ok
+test_15_stop_beats_reordered_start (__main__.Checks.test_15_stop_beats_reordered_start) ... ok
+test_16_expired_pending_start (__main__.Checks.test_16_expired_pending_start) ... ok
+test_17_receiver_rejects_expired (__main__.Checks.test_17_receiver_rejects_expired) ... ok
+test_18_retry_same_key (__main__.Checks.test_18_retry_same_key) ... ok
+test_19_duplicate_does_not_extend_lease (__main__.Checks.test_19_duplicate_does_not_extend_lease) ... ok
+test_20_lease_expires_offline (__main__.Checks.test_20_lease_expires_offline) ... ok
+test_21_manual_stop_renewal_denied (__main__.Checks.test_21_manual_stop_renewal_denied) ... ok
+test_22_renew_before_expiry (__main__.Checks.test_22_renew_before_expiry) ... ok
+test_23_expired_lease_not_restarted (__main__.Checks.test_23_expired_lease_not_restarted) ... ok
+test_24_revoke_releases (__main__.Checks.test_24_revoke_releases) ... ok
+test_25_consent_no_restart (__main__.Checks.test_25_consent_no_restart) ... ok
+test_26_session_deadline_clamps_lease (__main__.Checks.test_26_session_deadline_clamps_lease) ... ok
+test_27_low_confidence (__main__.Checks.test_27_low_confidence) ... ok
+test_28_private_conflict_quiet_unknown (__main__.Checks.test_28_private_conflict_quiet_unknown) ... ok
+test_29_sustained_threshold (__main__.Checks.test_29_sustained_threshold) ... ok
+test_30_notification_cooldown (__main__.Checks.test_30_notification_cooldown) ... ok
+test_31_notification_dedupe (__main__.Checks.test_31_notification_dedupe) ... ok
+test_32_notifications_cancel_on_end (__main__.Checks.test_32_notifications_cancel_on_end) ... ok
+test_33_bounded_retry_uncertain (__main__.Checks.test_33_bounded_retry_uncertain) ... ok
+test_34_receiver_conflicting_payload (__main__.Checks.test_34_receiver_conflicting_payload) ... ok
+test_35_release_not_other_session (__main__.Checks.test_35_release_not_other_session) ... ok
+test_36_durable_commit_and_reconnect (__main__.Checks.test_36_durable_commit_and_reconnect) ... ok
+test_37_failed_transaction_not_receipted (__main__.Checks.test_37_failed_transaction_not_receipted) ... ok
+test_38_snapshot_lag (__main__.Checks.test_38_snapshot_lag) ... ok
+test_39_late_ack_does_not_undo_stop (__main__.Checks.test_39_late_ack_does_not_undo_stop) ... ok
+test_40_session_mismatch (__main__.Checks.test_40_session_mismatch) ... ok
+test_41_stale_revision (__main__.Checks.test_41_stale_revision) ... ok
+test_42_context_clear_cancels_pending_notice (__main__.Checks.test_42_context_clear_cancels_pending_notice) ... ok
+test_43_new_unknown_cancels_notice (__main__.Checks.test_43_new_unknown_cancels_notice) ... ok
+test_44_live_manual_stop_not_blocked_by_stale_clock (__main__.Checks.test_44_live_manual_stop_not_blocked_by_stale_clock) ... ok
+test_45_replayed_stop_not_executed (__main__.Checks.test_45_replayed_stop_not_executed) ... ok
+
+----------------------------------------------------------------------
+Ran 45 tests in 0.015s
+
+OK
