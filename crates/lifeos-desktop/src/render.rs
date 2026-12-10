@@ -387,6 +387,28 @@ fn date_label(v: &ProjectedView) -> String {
         .unwrap_or_else(|_| d.clone())
 }
 
+fn format_time_12h(raw: &str) -> String {
+    let (time_part, suffix) = match raw.strip_suffix(" UTC") {
+        Some(t) => (t, " UTC"),
+        None => (raw, ""),
+    };
+    let Some((h_str, m_str)) = time_part.split_once(':') else {
+        return raw.to_string();
+    };
+    let (Ok(hour), Ok(min)) = (h_str.parse::<u32>(), m_str.parse::<u32>()) else {
+        return raw.to_string();
+    };
+    if hour >= 24 || min >= 60 {
+        return raw.to_string();
+    }
+    let period = if hour < 12 { "AM" } else { "PM" };
+    let hour12 = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{hour12}:{min:02} {period}{suffix}")
+}
+
 fn draw_header(c: &mut Canvas<'_>, v: &ProjectedView, w: f64) {
     c.mark(0.0, 9.0, 13.0, c.pal.accent);
     c.text((26.0, 0.0), "LIFEOS", 26.0, c.pal.text, true, false);
@@ -399,11 +421,12 @@ fn draw_header(c: &mut Canvas<'_>, v: &ProjectedView, w: f64) {
         false,
     );
     if v.date.is_some() {
-        let right_lbl = format!(
-            "{} · AS OF {}",
-            date_label(v),
-            v.as_of_label.as_deref().unwrap_or("—")
-        );
+        let time_lbl = v
+            .as_of_label
+            .as_deref()
+            .map(format_time_12h)
+            .unwrap_or_else(|| "—".to_string());
+        let right_lbl = format!("{} · UPDATED {}", date_label(v), time_lbl);
         c.text((w, 42.0), &right_lbl, 16.0, c.pal.muted, true, true);
     }
 }
@@ -851,4 +874,20 @@ pub fn atomic_png(img: &RenderedImage, dest: &Path) -> std::io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_time_12h;
+
+    #[test]
+    fn format_time_12h_converts_24h_labels() {
+        assert_eq!(format_time_12h("00:05"), "12:05 AM");
+        assert_eq!(format_time_12h("09:30"), "9:30 AM");
+        assert_eq!(format_time_12h("12:00"), "12:00 PM");
+        assert_eq!(format_time_12h("15:10"), "3:10 PM");
+        assert_eq!(format_time_12h("23:59"), "11:59 PM");
+        assert_eq!(format_time_12h("15:10 UTC"), "3:10 PM UTC");
+        assert_eq!(format_time_12h("—"), "—");
+    }
 }

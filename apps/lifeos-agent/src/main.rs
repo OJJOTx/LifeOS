@@ -48,6 +48,7 @@ use uuid::Uuid;
 
 const MAX_LOG_BYTES: u64 = 1_048_576;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
+const WALLPAPER_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 const DEFAULT_ZONE: &str = "Africa/Cairo";
 
 struct RedactedLogger {
@@ -1459,8 +1460,9 @@ fn main() {
     let mut jump_detector = ClockJumpDetector::new(&clock);
     let mut last_checkpoint = Instant::now();
     let mut last_wp_refresh = Instant::now()
-        .checked_sub(Duration::from_secs(60))
+        .checked_sub(WALLPAPER_CHECK_INTERVAL)
         .unwrap_or_else(Instant::now);
+    let mut wp_force_refresh = false;
     let mut end_session_done: Option<Arc<(Mutex<bool>, Condvar)>> = None;
 
     loop {
@@ -1590,6 +1592,7 @@ fn main() {
                     br_rec.close(&mut storage, &clock, CloseReason::Pause);
                     lec_rec.close(&mut storage, &clock, CloseReason::Pause);
                     bus.publish_event(BusEvent::CapturePaused { paused: true });
+                    wp_force_refresh = true;
                     logger.log(now, "tray: paused 15m");
                 }
                 NativeEvent::TrayResume => {
@@ -1608,6 +1611,7 @@ fn main() {
                         );
                     }
                     bus.publish_event(BusEvent::CapturePaused { paused: false });
+                    wp_force_refresh = true;
                     logger.log(now, "tray: resumed");
                 }
                 NativeEvent::TrayTogglePrivacy => {
@@ -1689,6 +1693,7 @@ fn main() {
                     br_rec.close(&mut storage, &clock, CloseReason::Pause);
                     lec_rec.close(&mut storage, &clock, CloseReason::Pause);
                     bus.publish_event(BusEvent::CapturePaused { paused: true });
+                    wp_force_refresh = true;
                     logger.log(now, "ipc: capture paused");
                     let _ = reply.send(Response::Ack {
                         ok: true,
@@ -1711,6 +1716,7 @@ fn main() {
                         );
                     }
                     bus.publish_event(BusEvent::CapturePaused { paused: false });
+                    wp_force_refresh = true;
                     logger.log(now, "ipc: capture resumed");
                     let _ = reply.send(Response::Ack {
                         ok: true,
@@ -1930,6 +1936,7 @@ fn main() {
                                     local_date: saved.local_date.clone(),
                                     revision: saved.revision,
                                 });
+                                wp_force_refresh = true;
                                 Response::Plan { plan: Some(saved) }
                             }
                             Err(e) => Response::Error {
@@ -1961,6 +1968,7 @@ fn main() {
                                 local_date: p.local_date.clone(),
                                 revision: p.revision,
                             });
+                            wp_force_refresh = true;
                             Response::Plan { plan: Some(p) }
                         }
                         Err(e) => Response::Error {
@@ -2016,6 +2024,7 @@ fn main() {
                         Ok(_) => match storage.save_rules(expected_revision, &rules_json, now) {
                             Ok(rev) => {
                                 bus.publish_event(BusEvent::RulesUpdated { revision: rev });
+                                wp_force_refresh = true;
                                 Response::Rules {
                                     revision: rev,
                                     rules_json,
@@ -2048,10 +2057,13 @@ fn main() {
                         note,
                     };
                     let resp = match storage.add_override(&rec) {
-                        Ok(()) => Response::Ack {
-                            ok: true,
-                            message: format!("override {} added", rec.override_id),
-                        },
+                        Ok(()) => {
+                            wp_force_refresh = true;
+                            Response::Ack {
+                                ok: true,
+                                message: format!("override {} added", rec.override_id),
+                            }
+                        }
                         Err(e) => Response::Error {
                             code: e.code().to_string(),
                             message: e.to_string(),
@@ -2080,10 +2092,13 @@ fn main() {
                         note,
                     };
                     let resp = match storage.add_manual_record(&rec) {
-                        Ok(()) => Response::Ack {
-                            ok: true,
-                            message: format!("manual record {} added", rec.record_id),
-                        },
+                        Ok(()) => {
+                            wp_force_refresh = true;
+                            Response::Ack {
+                                ok: true,
+                                message: format!("manual record {} added", rec.record_id),
+                            }
+                        }
                         Err(e) => Response::Error {
                             code: e.code().to_string(),
                             message: e.to_string(),
@@ -2286,6 +2301,10 @@ fn main() {
                     });
                 }
                 v2_req => {
+                    let is_focus_change = matches!(
+                        v2_req,
+                        Request::FocusStart { .. } | Request::FocusStop { .. }
+                    );
                     let resp = handle_v2_ipc_request(
                         v2_req,
                         V2Runtime {
@@ -2303,6 +2322,9 @@ fn main() {
                             lecture_seen,
                         },
                     );
+                    if is_focus_change && matches!(resp, Response::AutomationStatus(_)) {
+                        wp_force_refresh = true;
+                    }
                     let _ = reply.send(resp);
                 }
             },
@@ -2400,6 +2422,7 @@ fn main() {
                 );
             }
             bus.publish_event(BusEvent::CapturePaused { paused: false });
+            wp_force_refresh = true;
             logger.log(now_utc, "pause timer expired; auto-resumed");
         }
 
@@ -2413,8 +2436,11 @@ fn main() {
             last_checkpoint = Instant::now();
         }
 
-        if wp_cfg.enabled && last_wp_refresh.elapsed() >= Duration::from_secs(60) {
-            last_wp_refresh = Instant::now();
+        if wp_cfg.enabled
+            && (wp_force_refresh || last_wp_refresh.elapsed() >= WALLPAPER_CHECK_INTERVAL)
+        {
+            let forced = wp_force_refresh;
+            wp_force_refresh = false;
             if let Ok(snap) = build_daily_snapshot(
                 &storage,
                 &mut bus,
@@ -2435,13 +2461,14 @@ fn main() {
                     &mut wp_gate,
                     clock.mono_ms(),
                     &dir,
-                    false,
+                    forced,
                 ) {
                     logger.log(now_utc, &format!("wallpaper refresh error: {e}"));
                 }
                 #[cfg(not(windows))]
                 let _ = snap;
             }
+            last_wp_refresh = Instant::now();
         }
     }
 

@@ -192,8 +192,29 @@ pub fn normalize_app_subject(subject: &str) -> Cow<'_, str> {
         "brave.exe" => Cow::Borrowed("app:brave"),
         "vivaldi.exe" => Cow::Borrowed("app:vivaldi"),
         "opera.exe" => Cow::Borrowed("app:opera"),
-        "code.exe" => Cow::Borrowed("app:vscode"),
-        "sumatrapdf.exe" | "acrord32.exe" => Cow::Borrowed("app:pdf"),
+        "code.exe"
+        | "code - insiders.exe"
+        | "antigravity.exe"
+        | "antigravity ide.exe"
+        | "cursor.exe"
+        | "windsurf.exe"
+        | "zed.exe"
+        | "devenv.exe"
+        | "idea64.exe"
+        | "pycharm64.exe"
+        | "rustrover64.exe"
+        | "webstorm64.exe"
+        | "clion64.exe"
+        | "goland64.exe"
+        | "studio64.exe"
+        | "sublime_text.exe"
+        | "windowsterminal.exe"
+        | "wt.exe"
+        | "powershell.exe"
+        | "pwsh.exe"
+        | "cmd.exe" => Cow::Borrowed("app:vscode"),
+        "sumatrapdf.exe" | "acrord32.exe" | "acrobat.exe" | "foxitpdfreader.exe"
+        | "foxitreader.exe" | "pdfxedit.exe" => Cow::Borrowed("app:pdf"),
         "student-tracker.exe" | "student tracker.exe" => Cow::Borrowed("app:student-tracker"),
         _ => Cow::Borrowed(subject),
     }
@@ -1077,4 +1098,22 @@ pub fn fuse(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_app_subject;
+
+    #[test]
+    fn normalize_app_subject_maps_windows_dev_and_pdf_apps() {
+        assert_eq!(normalize_app_subject("antigravity.exe"), "app:vscode");
+        assert_eq!(normalize_app_subject("Antigravity.exe"), "app:vscode");
+        assert_eq!(normalize_app_subject("antigravity ide.exe"), "app:vscode");
+        assert_eq!(normalize_app_subject("code.exe"), "app:vscode");
+        assert_eq!(normalize_app_subject("cursor.exe"), "app:vscode");
+        assert_eq!(normalize_app_subject("powershell.exe"), "app:vscode");
+        assert_eq!(normalize_app_subject("wt.exe"), "app:vscode");
+        assert_eq!(normalize_app_subject("acrobat.exe"), "app:pdf");
+        assert_eq!(normalize_app_subject("explorer.exe"), "explorer.exe");
+    }
 }
