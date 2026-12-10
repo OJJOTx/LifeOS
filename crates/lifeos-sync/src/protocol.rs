@@ -185,7 +185,13 @@ fn ensure_sync_schema(conn: &Connection) -> Result<()> {
             state TEXT NOT NULL,
             csr_fingerprint TEXT,
             scopes_json TEXT,
-            created_at_utc_ms INTEGER NOT NULL DEFAULT 0
+            created_at_utc_ms INTEGER NOT NULL DEFAULT 0,
+            csr_pem TEXT,
+            issued_cert_pem TEXT,
+            issued_cert_fingerprint TEXT,
+            assigned_peer_id TEXT,
+            assigned_epoch TEXT,
+            assigned_revision INTEGER
         ) STRICT;
         CREATE TABLE IF NOT EXISTS device_sync_status (
             device_id TEXT PRIMARY KEY NOT NULL REFERENCES devices(device_id) ON DELETE CASCADE,
@@ -962,6 +968,375 @@ pub fn approve_invite_on(
     .map_err(|e| Rejected::new(e.to_string()))?;
     tx.commit().map_err(|e| Rejected::new(e.to_string()))?;
     Ok(sel_set.into_iter().collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimedInvite {
+    pub invite_id: String,
+    pub csr_fingerprint: String,
+    pub poll_secret: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuedEnrollment {
+    pub peer_id: String,
+    pub epoch: String,
+    pub revision: i64,
+    pub issued_cert_fingerprint: String,
+    pub issued_cert_pem: String,
+    pub approved_scopes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum InvitePollStatus {
+    Pending,
+    Approved {
+        peer_id: String,
+        epoch: String,
+        revision: i64,
+        scopes: Vec<String>,
+        client_cert_pem: String,
+        issued_cert_fingerprint: String,
+    },
+    Rejected {
+        reason: String,
+    },
+}
+
+/// Real enrollment claim: validates one-time invite token, attempt/TTL caps,
+/// requested scopes, and PKCS#10 CSR proof-of-possession signature.
+/// Atomically transitions invite from `open` -> `pending` and issues a one-time
+/// `poll_secret` bound to `(invite_id, csr_fingerprint)` for status pickup.
+pub fn claim_invite_with_csr_on(
+    conn: &mut Connection,
+    inv: &str,
+    token: &str,
+    csr_pem: &str,
+    scopes: &[String],
+    now: i64,
+) -> Result<Option<ClaimedInvite>> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| Rejected::new(e.to_string()))?;
+    let row: Option<(Option<String>, i64, i64, String)> = tx
+        .query_row(
+            "SELECT secret_digest, expires_utc_ms, attempts, state
+             FROM pairing_invites WHERE invite_id = ?1",
+            params![inv],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(|e| Rejected::new(e.to_string()))?;
+    let Some((sec_digest_opt, expires, attempts, state)) = row else {
+        return Ok(None);
+    };
+    if state != "open" || now >= expires || attempts >= 5 {
+        return Ok(None);
+    }
+
+    let token_ok = sec_digest_opt.is_some_and(|sd| {
+        token.len() == 64 && ct_eq_hex(&hex::encode(Sha256::digest(token.as_bytes())), &sd)
+    });
+    let scopes_ok =
+        !scopes.is_empty() && scopes.iter().all(|s| PAIRING_SCOPES.contains(&s.as_str()));
+    let csr_parsed = crate::pki::parse_and_verify_csr_pem(csr_pem).ok();
+
+    let (token_and_scopes_ok, csr_fp) = match (token_ok && scopes_ok, csr_parsed) {
+        (true, Some((_der, fp))) => (true, fp),
+        _ => (false, String::new()),
+    };
+
+    if !token_and_scopes_ok {
+        tx.execute(
+            "UPDATE pairing_invites SET attempts = attempts + 1 WHERE invite_id = ?1",
+            params![inv],
+        )
+        .map_err(|e| Rejected::new(e.to_string()))?;
+        tx.commit().map_err(|e| Rejected::new(e.to_string()))?;
+        return Ok(None);
+    }
+
+    let poll_secret = random_hex(32)?;
+    let poll_digest = hex::encode(Sha256::digest(poll_secret.as_bytes()));
+    let mut dedup: Vec<String> = scopes.to_vec();
+    dedup.sort();
+    dedup.dedup();
+    let scopes_json = serde_json::to_string(&dedup).map_err(|e| Rejected::new(e.to_string()))?;
+    tx.execute(
+        "UPDATE pairing_invites
+         SET state = 'pending', secret_digest = ?1, csr_fingerprint = ?2, csr_pem = ?3, scopes_json = ?4
+         WHERE invite_id = ?5",
+        params![poll_digest, csr_fp, csr_pem, scopes_json, inv],
+    )
+    .map_err(|e| Rejected::new(e.to_string()))?;
+    tx.commit().map_err(|e| Rejected::new(e.to_string()))?;
+    Ok(Some(ClaimedInvite {
+        invite_id: inv.to_string(),
+        csr_fingerprint: csr_fp,
+        poll_secret,
+    }))
+}
+
+/// Real owner approval: signs the claimed PKCS#10 CSR with the local LifeOS CA,
+/// computes the actual issued X.509 certificate SHA-256 fingerprint, atomically
+/// enrolls the peer with that issued cert fingerprint (never the CSR fingerprint),
+/// and stages one-time cert delivery on `pairing_invites`.
+pub fn approve_and_issue_invite_on(
+    conn: &mut Connection,
+    ca: &crate::pki::CertAuthority,
+    inv: &str,
+    csr_fp: &str,
+    selected: &[String],
+    label: &str,
+    now: i64,
+) -> Result<IssuedEnrollment> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| Rejected::new(e.to_string()))?;
+    #[allow(clippy::type_complexity)]
+    let row: Option<(String, i64, Option<String>, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT state, expires_utc_ms, csr_fingerprint, scopes_json, csr_pem
+             FROM pairing_invites WHERE invite_id = ?1",
+            params![inv],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|e| Rejected::new(e.to_string()))?;
+    let Some((state, expires, row_fp, scopes_raw, csr_pem_opt)) = row else {
+        return Err(Rejected::new("expired or unconfirmed"));
+    };
+    require(
+        state == "pending" && now < expires && row_fp.as_deref() == Some(csr_fp),
+        "expired or unconfirmed",
+    )?;
+    let requested: BTreeSet<String> = scopes_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let sel_set: BTreeSet<String> = selected.iter().cloned().collect();
+    require(
+        !selected.is_empty() && sel_set.is_subset(&requested),
+        "scope escalation",
+    )?;
+    let csr_pem = csr_pem_opt.ok_or_else(|| Rejected::new("missing claimed csr_pem"))?;
+    let (csr_der, verified_csr_fp) = crate::pki::parse_and_verify_csr_pem(&csr_pem)
+        .map_err(|e| Rejected::new(format!("csr verify failed: {e}")))?;
+    require(verified_csr_fp == csr_fp, "csr fingerprint mismatch")?;
+
+    let (_cert_der, issued_cert_pem, issued_cert_fp) = ca
+        .sign_csr_der(&csr_der)
+        .map_err(|e| Rejected::new(format!("csr sign failed: {e}")))?;
+
+    let approved_scopes: Vec<String> = sel_set.into_iter().collect();
+    let scopes_json =
+        serde_json::to_string(&approved_scopes).map_err(|e| Rejected::new(e.to_string()))?;
+    let allow_usage = approved_scopes.iter().any(|s| s == "usage:write");
+
+    let peer_id = Uuid::new_v4().hyphenated().to_string();
+    let epoch = Uuid::new_v4().hyphenated().to_string();
+    let rev: i64 = 1;
+
+    tx.execute(
+        "INSERT INTO devices (device_id, platform, label, enrolled_utc_ms, enabled)
+         VALUES (?1, 'android', ?2, ?3, 1)",
+        params![peer_id, label, now.max(0)],
+    )
+    .map_err(|e| Rejected::new(e.to_string()))?;
+
+    let stream_key = format!("android:{epoch}");
+    tx.execute(
+        "INSERT INTO streams (device_id, stream_key, kind) VALUES (?1, ?2, 'android_app')",
+        params![peer_id, stream_key],
+    )
+    .map_err(|e| Rejected::new(e.to_string()))?;
+    let stream_id = tx.last_insert_rowid();
+
+    tx.execute(
+        "INSERT INTO sync_grants (peer_id, epoch, revision, active, usage_allowed, scopes_json, cert_fingerprint, stream_id, cursor, updated_at_utc_ms)
+         VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, 0, ?8)",
+        params![
+            peer_id,
+            epoch,
+            rev,
+            i64::from(allow_usage),
+            scopes_json,
+            issued_cert_fp,
+            stream_id,
+            now.max(0)
+        ],
+    )
+    .map_err(|e| Rejected::new(e.to_string()))?;
+
+    tx.execute(
+        "INSERT OR REPLACE INTO device_sync_status (device_id, phone_actual, phone_confirmed_fresh, updated_at_utc_ms)
+         VALUES (?1, 'unavailable', 0, ?2)",
+        params![peer_id, now.max(0)],
+    )
+    .map_err(|e| Rejected::new(e.to_string()))?;
+
+    tx.execute(
+        "UPDATE pairing_invites
+         SET state = 'consumed',
+             scopes_json = ?1,
+             issued_cert_pem = ?2,
+             issued_cert_fingerprint = ?3,
+             assigned_peer_id = ?4,
+             assigned_epoch = ?5,
+             assigned_revision = ?6
+         WHERE invite_id = ?7",
+        params![
+            scopes_json,
+            issued_cert_pem,
+            issued_cert_fp,
+            peer_id,
+            epoch,
+            rev,
+            inv
+        ],
+    )
+    .map_err(|e| Rejected::new(e.to_string()))?;
+    tx.commit().map_err(|e| Rejected::new(e.to_string()))?;
+
+    Ok(IssuedEnrollment {
+        peer_id,
+        epoch,
+        revision: rev,
+        issued_cert_fingerprint: issued_cert_fp,
+        issued_cert_pem,
+        approved_scopes,
+    })
+}
+
+/// Phone polls `/v1/pair/status` with `(invite_id, poll_secret, csr_fingerprint)`.
+/// Once owner approves, returns the signed client certificate PEM **once** and
+/// clears the staged certificate and poll secret from `pairing_invites`.
+pub fn poll_invite_status_on(
+    conn: &mut Connection,
+    inv: &str,
+    poll_secret: &str,
+    csr_fp: &str,
+    now: i64,
+) -> Result<InvitePollStatus> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| Rejected::new(e.to_string()))?;
+    #[allow(clippy::type_complexity)]
+    let row: Option<(
+        Option<String>,
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+    )> = tx
+        .query_row(
+            "SELECT secret_digest, expires_utc_ms, state, csr_fingerprint, scopes_json,
+                    issued_cert_pem, issued_cert_fingerprint, assigned_peer_id, assigned_epoch, assigned_revision
+             FROM pairing_invites WHERE invite_id = ?1",
+            params![inv],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| Rejected::new(e.to_string()))?;
+    let Some((
+        sec_digest_opt,
+        expires,
+        state,
+        row_fp,
+        scopes_raw,
+        cert_pem_opt,
+        cert_fp_opt,
+        peer_opt,
+        epoch_opt,
+        rev_opt,
+    )) = row
+    else {
+        return Ok(InvitePollStatus::Rejected {
+            reason: "unknown_invite".to_string(),
+        });
+    };
+
+    let secret_ok = sec_digest_opt.is_some_and(|sd| {
+        poll_secret.len() == 64
+            && ct_eq_hex(&hex::encode(Sha256::digest(poll_secret.as_bytes())), &sd)
+    });
+    if !secret_ok || row_fp.as_deref() != Some(csr_fp) {
+        return Ok(InvitePollStatus::Rejected {
+            reason: "unauthorized".to_string(),
+        });
+    }
+
+    if state == "pending" {
+        if now >= expires {
+            return Ok(InvitePollStatus::Rejected {
+                reason: "expired".to_string(),
+            });
+        }
+        return Ok(InvitePollStatus::Pending);
+    }
+
+    if state == "consumed"
+        && let (Some(cert_pem), Some(cert_fp), Some(peer_id), Some(epoch), Some(revision)) =
+            (cert_pem_opt, cert_fp_opt, peer_opt, epoch_opt, rev_opt)
+    {
+        let scopes: Vec<String> = scopes_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .unwrap_or_default();
+        // One-time delivery: wipe staged certificate and poll secret immediately
+        tx.execute(
+            "UPDATE pairing_invites SET issued_cert_pem = NULL, secret_digest = NULL WHERE invite_id = ?1",
+            params![inv],
+        )
+        .map_err(|e| Rejected::new(e.to_string()))?;
+        tx.commit().map_err(|e| Rejected::new(e.to_string()))?;
+        return Ok(InvitePollStatus::Approved {
+            peer_id,
+            epoch,
+            revision,
+            scopes,
+            client_cert_pem: cert_pem,
+            issued_cert_fingerprint: cert_fp,
+        });
+    }
+
+    Ok(InvitePollStatus::Rejected {
+        reason: "unavailable".to_string(),
+    })
+}
+
+pub fn has_active_enrollment_invites_on(conn: &Connection, now: i64) -> Result<bool> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pairing_invites
+             WHERE (state IN ('open', 'pending') AND expires_utc_ms > ?1)
+                OR (state = 'consumed' AND issued_cert_pem IS NOT NULL)",
+            params![now],
+            |r| r.get(0),
+        )
+        .map_err(|e| Rejected::new(e.to_string()))?;
+    Ok(count > 0)
 }
 
 pub fn cancel_invite_on(conn: &mut Connection, inv: &str) -> Result<()> {

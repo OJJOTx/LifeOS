@@ -206,6 +206,47 @@ impl CertAuthority {
     }
 }
 
+/// Parses a PKCS#10 CSR PEM, validates its DER structure and proof-of-possession signature
+/// via `rcgen::CertificateSigningRequestParams::from_der`, and returns `(csr_der, csr_sha256_hex)`.
+pub fn parse_and_verify_csr_pem(csr_pem: &str) -> Result<(Vec<u8>, String)> {
+    let mut cur = std::io::Cursor::new(csr_pem.as_bytes());
+    let mut csr_der: Option<Vec<u8>> = None;
+    while let Some(item) =
+        rustls_pemfile::read_one(&mut cur).map_err(|e| PkiError(format!("parse csr pem: {e}")))?
+    {
+        if let rustls_pemfile::Item::Csr(der) = item {
+            csr_der = Some(der.to_vec());
+            break;
+        }
+    }
+    let der = csr_der.ok_or_else(|| PkiError("missing CERTIFICATE REQUEST block".to_string()))?;
+    if der.is_empty() || der.len() > 16 * 1024 {
+        return Err(PkiError("csr der length out of bounds".to_string()));
+    }
+    let typed = rustls_pki_types::CertificateSigningRequestDer::from(der.as_slice());
+    let _ = CertificateSigningRequestParams::from_der(&typed)
+        .map_err(|e| PkiError(format!("invalid csr proof-of-possession: {e}")))?;
+    let fp = cert_fingerprint_hex(&der);
+    Ok((der, fp))
+}
+
+/// Generates a fresh ECDSA P-256 keypair and PKCS#10 CSR for client enrollment.
+/// Returns `(csr_pem, csr_der, csr_fingerprint_hex, client_private_key_pem)`.
+pub fn generate_client_csr(label: &str) -> Result<(String, Vec<u8>, String, String)> {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+        .map_err(|e| PkiError(format!("client csr key: {e}")))?;
+    let mut params = CertificateParams::new(Vec::<String>::new())
+        .map_err(|e| PkiError(format!("client csr params: {e}")))?;
+    params.distinguished_name.push(DnType::CommonName, label);
+    let csr = params
+        .serialize_request(&key)
+        .map_err(|e| PkiError(format!("serialize csr: {e}")))?;
+    let der = csr.der().to_vec();
+    let fp = cert_fingerprint_hex(&der);
+    let pem = csr.pem().map_err(|e| PkiError(format!("csr pem: {e}")))?;
+    Ok((pem, der, fp, key.serialize_pem()))
+}
+
 pub fn load_or_create_persistent_pki(
     pki_dir: &Path,
     server_ips: &[IpAddr],

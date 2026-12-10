@@ -148,6 +148,12 @@ enum AgentMsg {
         body: Vec<u8>,
         reply: SyncSender<HttpResponse>,
     },
+    EnrollHttp {
+        method: String,
+        path: String,
+        body: Vec<u8>,
+        reply: SyncSender<HttpResponse>,
+    },
 }
 
 /// Convert an event's occurrence monotonic time into a conservative `(mono_ms, utc_ms)` pair
@@ -296,6 +302,149 @@ fn start_mtls_server_for_bind(
     Ok((handle, srv_fp))
 }
 
+fn start_enrollment_server_for_bind(
+    bind_str: &str,
+    pki_dir: &Path,
+    inbox: PrioritizedInbox<AgentMsg>,
+) -> Result<MtlsServerHandle, String> {
+    let base: SocketAddr = bind_str
+        .parse()
+        .map_err(|e| format!("invalid bind socket address '{bind_str}': {e}"))?;
+    if !is_allowed_private_bind(base.ip()) {
+        return Err(format!(
+            "refusing non-private enrollment bind address '{}'",
+            base.ip()
+        ));
+    }
+    let (ca, srv) =
+        load_or_create_persistent_pki(pki_dir, &[base.ip()]).map_err(|e| e.to_string())?;
+    let handler = Arc::new(
+        move |method: &str, path: &str, _peer: Option<&PeerAuth>, body: &[u8]| {
+            let (reply_tx, reply_rx) = sync_channel(1);
+            if !inbox.try_send_normal(
+                AgentMsg::EnrollHttp {
+                    method: method.to_string(),
+                    path: path.to_string(),
+                    body: body.to_vec(),
+                    reply: reply_tx,
+                },
+                false,
+            ) {
+                return HttpResponse::bad_request("agent busy");
+            }
+            reply_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| HttpResponse::bad_request("timeout"))
+        },
+    );
+    let enroll_port = base.port().checked_add(1).unwrap_or(0);
+    let primary_addr = SocketAddr::new(base.ip(), enroll_port);
+    MtlsServerHandle::start(
+        primary_addr,
+        &ca.ca_cert_der,
+        &srv,
+        BTreeMap::new(),
+        false,
+        handler.clone(),
+    )
+    .or_else(|_| {
+        MtlsServerHandle::start(
+            SocketAddr::new(base.ip(), 0),
+            &ca.ca_cert_der,
+            &srv,
+            BTreeMap::new(),
+            false,
+            handler,
+        )
+    })
+}
+
+fn handle_enroll_http(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    storage: &mut Storage,
+    now_utc_ms: i64,
+) -> HttpResponse {
+    match (method, path) {
+        ("POST", "/v1/pair/claim") => {
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return HttpResponse::bad_request("invalid json");
+            };
+            let Some(invite_id) = val.get("invite_id").and_then(serde_json::Value::as_str) else {
+                return HttpResponse::bad_request("missing invite_id");
+            };
+            let Some(token) = val.get("token").and_then(serde_json::Value::as_str) else {
+                return HttpResponse::bad_request("missing token");
+            };
+            let Some(csr_pem) = val.get("csr_pem").and_then(serde_json::Value::as_str) else {
+                return HttpResponse::bad_request("missing csr_pem");
+            };
+            let scopes: Vec<String> = val
+                .get("scopes")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            match protocol::claim_invite_with_csr_on(
+                storage.connection_mut(),
+                invite_id,
+                token,
+                csr_pem,
+                &scopes,
+                now_utc_ms,
+            ) {
+                Ok(Some(claimed)) => HttpResponse::ok_json(
+                    serde_json::to_vec(&serde_json::json!({
+                        "claimed": true,
+                        "invite_id": claimed.invite_id,
+                        "csr_fingerprint": claimed.csr_fingerprint,
+                        "poll_secret": claimed.poll_secret,
+                    }))
+                    .unwrap_or_default(),
+                ),
+                Ok(None) => HttpResponse::denied("DENIED"),
+                Err(e) => HttpResponse::bad_request(&e.to_string()),
+            }
+        }
+        ("POST", "/v1/pair/status") => {
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return HttpResponse::bad_request("invalid json");
+            };
+            let Some(invite_id) = val.get("invite_id").and_then(serde_json::Value::as_str) else {
+                return HttpResponse::bad_request("missing invite_id");
+            };
+            let Some(poll_secret) = val.get("poll_secret").and_then(serde_json::Value::as_str)
+            else {
+                return HttpResponse::bad_request("missing poll_secret");
+            };
+            let Some(csr_fp) = val
+                .get("csr_fingerprint")
+                .and_then(serde_json::Value::as_str)
+            else {
+                return HttpResponse::bad_request("missing csr_fingerprint");
+            };
+            match protocol::poll_invite_status_on(
+                storage.connection_mut(),
+                invite_id,
+                poll_secret,
+                csr_fp,
+                now_utc_ms,
+            ) {
+                Ok(status) => {
+                    HttpResponse::ok_json(serde_json::to_vec(&status).unwrap_or_default())
+                }
+                Err(e) => HttpResponse::bad_request(&e.to_string()),
+            }
+        }
+        _ => HttpResponse::not_found(),
+    }
+}
+
 fn automation_status_from_storage(storage: &Storage) -> Result<AutomationStatusInfo, String> {
     let s = automation::state_on(storage.connection()).map_err(|e| e.to_string())?;
     let rows = automation::rows_on(storage.connection()).map_err(|e| e.to_string())?;
@@ -324,6 +473,7 @@ struct V2Runtime<'a> {
     pki_dir: &'a Path,
     sync_cfg: &'a mut SyncConfig,
     mtls_srv: &'a mut Option<MtlsServerHandle>,
+    enroll_srv: &'a mut Option<MtlsServerHandle>,
     srv_fp: &'a mut Option<String>,
     inbox: &'a PrioritizedInbox<AgentMsg>,
     pause_state: &'a PausedSetting,
@@ -387,6 +537,9 @@ fn handle_v2_ipc_request(req: Request, v2: V2Runtime<'_>) -> Response {
             }
         }
         Request::SyncDisable => {
+            if let Some(old) = v2.enroll_srv.take() {
+                old.stop();
+            }
             if let Some(old) = v2.mtls_srv.take() {
                 old.stop();
             }
@@ -429,6 +582,14 @@ fn handle_v2_ipc_request(req: Request, v2: V2Runtime<'_>) -> Response {
             {
                 *v2.srv_fp = Some(srv.fingerprint);
             }
+            if v2.sync_cfg.enabled
+                && v2.enroll_srv.is_none()
+                && let Some(ref bind_addr) = v2.sync_cfg.bind_addr
+                && let Ok(esrv) =
+                    start_enrollment_server_for_bind(bind_addr, v2.pki_dir, v2.inbox.clone())
+            {
+                *v2.enroll_srv = Some(esrv);
+            }
             match protocol::create_invite_on(v2.storage.connection_mut(), now, v2.srv_fp.as_deref())
             {
                 Ok(inv) => Response::PairInvite(inv),
@@ -452,38 +613,37 @@ fn handle_v2_ipc_request(req: Request, v2: V2Runtime<'_>) -> Response {
             csr_fingerprint,
             scopes,
         } => {
-            match protocol::approve_invite_on(
+            let (ca, _srv) = match load_or_create_persistent_pki(v2.pki_dir, &[]) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return Response::Error {
+                        code: "PAIR_PKI_ERROR".to_string(),
+                        message: e.to_string(),
+                    };
+                }
+            };
+            match protocol::approve_and_issue_invite_on(
                 v2.storage.connection_mut(),
+                &ca,
                 &invite_id,
                 &csr_fingerprint,
                 &scopes,
+                "Paired Android",
                 now,
             ) {
-                Ok(approved_scopes) => {
-                    let peer_id = Uuid::new_v4().hyphenated().to_string();
-                    let allow_usage = approved_scopes.iter().any(|s| s == "usage:write");
-                    match protocol::enroll_on(
-                        v2.storage.connection_mut(),
-                        &peer_id,
-                        "Paired Android",
-                        now,
-                        allow_usage,
-                        Some(&approved_scopes),
-                        Some(&csr_fingerprint),
-                    ) {
-                        Ok((epoch, rev)) => {
-                            if let Some(srv) = v2.mtls_srv.as_ref() {
-                                srv.set_peers(active_mtls_peers(v2.storage));
-                            }
-                            Response::Ack {
-                                ok: true,
-                                message: format!("approved peer={peer_id} epoch={epoch} rev={rev}"),
-                            }
-                        }
-                        Err(e) => Response::Error {
-                            code: "PAIR_ENROLL_ERROR".to_string(),
-                            message: e.to_string(),
-                        },
+                Ok(issued) => {
+                    if let Some(srv) = v2.mtls_srv.as_ref() {
+                        srv.set_peers(active_mtls_peers(v2.storage));
+                    }
+                    Response::Ack {
+                        ok: true,
+                        message: format!(
+                            "approved peer={} epoch={} rev={} cert_fp={}",
+                            issued.peer_id,
+                            issued.epoch,
+                            issued.revision,
+                            issued.issued_cert_fingerprint
+                        ),
                     }
                 }
                 Err(e) => Response::Error {
@@ -494,10 +654,18 @@ fn handle_v2_ipc_request(req: Request, v2: V2Runtime<'_>) -> Response {
         }
         Request::PairCancel { invite_id } => {
             match protocol::cancel_invite_on(v2.storage.connection_mut(), &invite_id) {
-                Ok(()) => Response::Ack {
-                    ok: true,
-                    message: format!("cancelled invite {invite_id}"),
-                },
+                Ok(()) => {
+                    if !protocol::has_active_enrollment_invites_on(v2.storage.connection(), now)
+                        .unwrap_or(false)
+                        && let Some(esrv) = v2.enroll_srv.take()
+                    {
+                        esrv.stop();
+                    }
+                    Response::Ack {
+                        ok: true,
+                        message: format!("cancelled invite {invite_id}"),
+                    }
+                }
                 Err(e) => Response::Error {
                     code: "PAIR_CANCEL_ERROR".to_string(),
                     message: e.to_string(),
@@ -1517,6 +1685,7 @@ fn main() {
     let mut sync_cfg = load_sync_config(&storage);
     let pki_dir = dir.join("pki");
     let mut mtls_srv: Option<MtlsServerHandle> = None;
+    let mut enroll_srv: Option<MtlsServerHandle> = None;
     let mut srv_fp: Option<String> = None;
     let mut bus = EventBus::new(Uuid::new_v4());
     let mut wp_controller = SnapshotController::new(wp_cfg.allow_aliases, wp_cfg.show_score);
@@ -3143,6 +3312,7 @@ fn main() {
                                 pki_dir: &pki_dir,
                                 sync_cfg: &mut sync_cfg,
                                 mtls_srv: &mut mtls_srv,
+                                enroll_srv: &mut enroll_srv,
                                 srv_fp: &mut srv_fp,
                                 inbox: &inbox,
                                 pause_state: &pause_state,
@@ -3184,6 +3354,7 @@ fn main() {
                     pki_dir: &pki_dir,
                     sync_cfg: &mut sync_cfg,
                     mtls_srv: &mut mtls_srv,
+                    enroll_srv: &mut enroll_srv,
                     srv_fp: &mut srv_fp,
                     inbox: &inbox,
                     pause_state: &pause_state,
@@ -3192,6 +3363,23 @@ fn main() {
                     lecture_health: &lec_h,
                 };
                 let resp = handle_sync_http(&method, &path, peer.as_ref(), &body, &mut v2);
+                let _ = reply.send(resp);
+            }
+            RecvOutcome::Msg(AgentMsg::EnrollHttp {
+                method,
+                path,
+                body,
+                reply,
+            }) => {
+                let now_u = clock.now_utc_ms();
+                let resp = handle_enroll_http(&method, &path, &body, &mut storage, now_u);
+                if enroll_srv.is_some()
+                    && !protocol::has_active_enrollment_invites_on(storage.connection(), now_u)
+                        .unwrap_or(false)
+                    && let Some(esrv) = enroll_srv.take()
+                {
+                    esrv.stop();
+                }
                 let _ = reply.send(resp);
             }
             RecvOutcome::Timeout => {}
@@ -3305,6 +3493,17 @@ fn main() {
                     lec_rec.checkpoint(&mut storage, &clock);
                 }
             }
+            if enroll_srv.is_some()
+                && !protocol::has_active_enrollment_invites_on(storage.connection(), now_utc)
+                    .unwrap_or(false)
+                && let Some(esrv) = enroll_srv.take()
+            {
+                esrv.stop();
+                logger.log(
+                    now_utc,
+                    "enrollment TLS listener stopped (no active pairing invites)",
+                );
+            }
             last_checkpoint = Instant::now();
         }
 
@@ -3369,6 +3568,9 @@ fn main() {
         }
     }
 
+    if let Some(esrv) = enroll_srv.take() {
+        esrv.stop();
+    }
     if let Some(srv) = mtls_srv.take() {
         srv.stop();
     }
