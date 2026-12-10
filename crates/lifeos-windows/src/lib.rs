@@ -60,6 +60,37 @@ pub enum NativeEvent {
     EndSession { done: Arc<(Mutex<bool>, Condvar)> },
 }
 
+impl NativeEvent {
+    /// Hard session/power/privacy/shutdown boundaries take priority over normal telemetry
+    /// so they cannot be dropped behind a saturated foreground/presence queue.
+    pub fn is_priority(&self) -> bool {
+        !matches!(
+            self,
+            Self::ForegroundHwnd { .. } | Self::Presence { .. } | Self::PowerSupplyChanged { .. }
+        )
+    }
+
+    pub fn occurrence_mono_ms(&self) -> Option<i64> {
+        match self {
+            Self::ForegroundHwnd { mono_ms, .. }
+            | Self::Presence { mono_ms, .. }
+            | Self::SessionLocked { mono_ms }
+            | Self::SessionUnlocked { mono_ms }
+            | Self::SessionDisconnected { mono_ms }
+            | Self::SessionConnected { mono_ms }
+            | Self::SessionLogoff { mono_ms }
+            | Self::PowerSuspend { mono_ms }
+            | Self::PowerResume { mono_ms }
+            | Self::PowerSupplyChanged { mono_ms, .. } => Some(*mono_ms),
+            Self::TrayPause15m
+            | Self::TrayResume
+            | Self::TrayTogglePrivacy
+            | Self::TrayQuit
+            | Self::EndSession { .. } => None,
+        }
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::cell::RefCell;
@@ -124,6 +155,11 @@ mod imp {
     static MESSAGE_HWND: AtomicIsize = AtomicIsize::new(0);
     thread_local! {
         static TRAY_ICON: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+    }
+
+    /// Bind the Win32 message loop's monotonic clock origin to the agent's shared `SystemClock` epoch.
+    pub fn init_monotonic_epoch(epoch: Instant) {
+        let _ = EPOCH.set(epoch);
     }
 
     fn mono_ms() -> i64 {
@@ -849,6 +885,7 @@ pub use imp::*;
 mod stub {
     use super::*;
 
+    pub fn init_monotonic_epoch(_epoch: Instant) {}
     pub fn hook_drop_count() -> u64 {
         0
     }

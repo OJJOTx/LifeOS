@@ -15,11 +15,13 @@ use serde::Serialize;
 use uuid::Uuid;
 
 pub mod algebra;
+pub mod v3_store;
 
 const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
 const MIGRATION_002: &str = include_str!("../migrations/002_v1_plans_and_rules.sql");
 const MIGRATION_003: &str = include_str!("../migrations/003_v2_sync_and_automation.sql");
-const SCHEMA_VERSION: i32 = 3;
+const MIGRATION_004: &str = include_str!("../migrations/004_v3_repair_tasks_actors_fences.sql");
+const SCHEMA_VERSION: i32 = 4;
 
 pub struct Storage {
     conn: Connection,
@@ -398,6 +400,14 @@ impl Storage {
             return Err(IngestError::GenerationClosed);
         }
 
+        let stream_kind_str: String = tx
+            .query_row(
+                "SELECT kind FROM streams WHERE stream_id = ?1",
+                params![stream_id],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+
         let mut cursor = covered_until;
         for span in &batch.spans {
             if span.start_offset_ms != cursor {
@@ -407,6 +417,36 @@ impl Storage {
                         "expected start_offset_ms {}, got {}",
                         cursor, span.start_offset_ms
                     ),
+                });
+            }
+            let span_start_utc =
+                anchor_utc_ms
+                    .checked_add(span.start_offset_ms)
+                    .ok_or_else(|| IngestError::Invalid {
+                        code: "UTC_OVERFLOW",
+                        detail: "anchor_utc_ms + start_offset_ms overflow".to_string(),
+                    })?;
+            let span_end_utc = anchor_utc_ms
+                .checked_add(span.end_offset_ms)
+                .ok_or_else(|| IngestError::Invalid {
+                    code: "UTC_OVERFLOW",
+                    detail: "anchor_utc_ms + end_offset_ms overflow".to_string(),
+                })?;
+            let fenced: Option<String> = tx
+                .query_row(
+                    "SELECT fence_id FROM deletion_fences
+                     WHERE (stream_kind IS NULL OR stream_kind = ?1)
+                       AND to_utc_ms > ?2 AND from_utc_ms < ?3
+                     LIMIT 1",
+                    params![&stream_kind_str, span_start_utc, span_end_utc],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            if fenced.is_some() {
+                return Err(IngestError::Invalid {
+                    code: "DELETION_FENCED",
+                    detail: "span overlaps a deleted/fenced time range".to_string(),
                 });
             }
 
@@ -1073,6 +1113,21 @@ impl Storage {
             .map_err(map_sqlite_err)?;
         }
 
+        tx.execute(
+            "INSERT INTO daily_plan_revisions
+             (plan_id, local_date, revision, effective_utc_ms, finalized, plan_json, provenance)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'owner_edit')",
+            params![
+                &plan_id_str,
+                &stored.local_date,
+                next_rev as i64,
+                now_utc_ms.max(0),
+                i64::from(stored.finalized),
+                &json,
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+
         tx.commit().map_err(map_sqlite_err)?;
         Ok(stored)
     }
@@ -1104,10 +1159,31 @@ impl Storage {
         if cur_rev != expected_revision {
             return Err(IngestError::Conflict);
         }
+        let next_rev = cur_rev + 1;
         tx.execute(
-            "UPDATE daily_plans SET finalized = 1, revision = revision + 1, updated_utc_ms = ?1
-             WHERE local_date = ?2",
-            params![now_utc_ms, local_date],
+            "UPDATE daily_plans SET finalized = 1, revision = ?1, updated_utc_ms = ?2
+             WHERE local_date = ?3",
+            params![next_rev as i64, now_utc_ms, local_date],
+        )
+        .map_err(map_sqlite_err)?;
+        let cur_json: String = tx
+            .query_row(
+                "SELECT plan_json FROM daily_plans WHERE local_date = ?1",
+                params![local_date],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+        tx.execute(
+            "INSERT INTO daily_plan_revisions
+             (plan_id, local_date, revision, effective_utc_ms, finalized, plan_json, provenance)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, 'owner_finalize')",
+            params![
+                &_pid,
+                local_date,
+                next_rev as i64,
+                now_utc_ms.max(0),
+                &cur_json
+            ],
         )
         .map_err(map_sqlite_err)?;
         tx.commit().map_err(map_sqlite_err)?;
@@ -1284,7 +1360,8 @@ impl Storage {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT monitor_id, original_path, last_applied_path, owned, updated_utc_ms
+                "SELECT monitor_id, original_path, last_applied_path, owned, updated_utc_ms,
+                        pending_path, restore_error
                  FROM wallpaper_ownership ORDER BY monitor_id ASC",
             )
             .map_err(map_sqlite_err)?;
@@ -1296,6 +1373,8 @@ impl Storage {
                     last_applied_path: r.get(2)?,
                     owned: r.get::<_, i64>(3)? != 0,
                     updated_utc_ms: r.get(4)?,
+                    pending_path: r.get(5)?,
+                    restore_error: r.get(6)?,
                 })
             })
             .map_err(map_sqlite_err)?
@@ -1311,19 +1390,23 @@ impl Storage {
         self.conn
             .execute(
                 "INSERT INTO wallpaper_ownership
-                 (monitor_id, original_path, last_applied_path, owned, updated_utc_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 (monitor_id, original_path, last_applied_path, owned, updated_utc_ms, pending_path, restore_error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(monitor_id) DO UPDATE SET
                    original_path = excluded.original_path,
                    last_applied_path = excluded.last_applied_path,
                    owned = excluded.owned,
-                   updated_utc_ms = excluded.updated_utc_ms",
+                   updated_utc_ms = excluded.updated_utc_ms,
+                   pending_path = excluded.pending_path,
+                   restore_error = excluded.restore_error",
                 params![
                     &rec.monitor_id,
                     &rec.original_path,
                     &rec.last_applied_path,
                     i64::from(rec.owned),
-                    rec.updated_utc_ms
+                    rec.updated_utc_ms,
+                    &rec.pending_path,
+                    &rec.restore_error
                 ],
             )
             .map_err(map_sqlite_err)?;
@@ -1594,16 +1677,7 @@ fn apply_migrations(conn: &Connection, db_path: Option<&Path>) -> Result<(), Ing
             conn.execute_batch(MIGRATION_001).map_err(map_sqlite_err)?;
             conn.execute_batch(MIGRATION_002).map_err(map_sqlite_err)?;
             conn.execute_batch(MIGRATION_003).map_err(map_sqlite_err)?;
-            let post_ver: i32 = conn
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .map_err(map_sqlite_err)?;
-            if post_ver != SCHEMA_VERSION {
-                return Err(IngestError::Storage(format!(
-                    "expected user_version {} after initial migrations, got {}",
-                    SCHEMA_VERSION, post_ver
-                )));
-            }
-            Ok(())
+            conn.execute_batch(MIGRATION_004).map_err(map_sqlite_err)?;
         }
         1 => {
             if let Some(path) = db_path {
@@ -1611,38 +1685,38 @@ fn apply_migrations(conn: &Connection, db_path: Option<&Path>) -> Result<(), Ing
             }
             conn.execute_batch(MIGRATION_002).map_err(map_sqlite_err)?;
             conn.execute_batch(MIGRATION_003).map_err(map_sqlite_err)?;
-            let post_ver: i32 = conn
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .map_err(map_sqlite_err)?;
-            if post_ver != SCHEMA_VERSION {
-                return Err(IngestError::Storage(format!(
-                    "expected user_version {} after v1->v3 migration, got {}",
-                    SCHEMA_VERSION, post_ver
-                )));
-            }
-            Ok(())
+            conn.execute_batch(MIGRATION_004).map_err(map_sqlite_err)?;
         }
         2 => {
             if let Some(path) = db_path {
                 backup_before_migration(conn, path, 2)?;
             }
             conn.execute_batch(MIGRATION_003).map_err(map_sqlite_err)?;
-            let post_ver: i32 = conn
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .map_err(map_sqlite_err)?;
-            if post_ver != SCHEMA_VERSION {
-                return Err(IngestError::Storage(format!(
-                    "expected user_version {} after v2->v3 migration, got {}",
-                    SCHEMA_VERSION, post_ver
-                )));
-            }
-            Ok(())
+            conn.execute_batch(MIGRATION_004).map_err(map_sqlite_err)?;
         }
-        v if v == SCHEMA_VERSION => Ok(()),
-        v => Err(IngestError::Storage(format!(
-            "unsupported database schema user_version {v} (supported: {SCHEMA_VERSION})"
-        ))),
+        3 => {
+            if let Some(path) = db_path {
+                backup_before_migration(conn, path, 3)?;
+            }
+            conn.execute_batch(MIGRATION_004).map_err(map_sqlite_err)?;
+        }
+        v if v == SCHEMA_VERSION => return Ok(()),
+        v => {
+            return Err(IngestError::Storage(format!(
+                "unsupported database schema user_version {v} (supported: {SCHEMA_VERSION})"
+            )));
+        }
     }
+    let post_ver: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(map_sqlite_err)?;
+    if post_ver != SCHEMA_VERSION {
+        return Err(IngestError::Storage(format!(
+            "expected user_version {} after migrations, got {}",
+            SCHEMA_VERSION, post_ver
+        )));
+    }
+    Ok(())
 }
 
 fn backup_before_migration(

@@ -31,6 +31,8 @@ pub struct ApprovedResources {
     pub chatgpt_contexts: Vec<String>,
     #[serde(default)]
     pub excluded_domains: Vec<String>,
+    #[serde(default)]
+    pub excluded_apps: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +65,15 @@ pub struct RuleConfig {
 impl RuleConfig {
     pub fn starter() -> Self {
         serde_json::from_str(STARTER_RULES_JSON).expect("starter rules.json is valid")
+    }
+
+    pub fn is_app_excluded(&self, raw_app: &str) -> bool {
+        let lower = raw_app.trim().to_ascii_lowercase();
+        let norm = normalize_app_subject(&lower);
+        self.approved_resources.excluded_apps.iter().any(|ex| {
+            let ex_l = ex.trim().to_ascii_lowercase();
+            !ex_l.is_empty() && (ex_l == lower || ex_l == norm.as_ref())
+        })
     }
 }
 

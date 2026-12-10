@@ -29,6 +29,14 @@ impl SystemClock {
             epoch: Instant::now(),
         }
     }
+
+    pub fn from_epoch(epoch: Instant) -> Self {
+        Self { epoch }
+    }
+
+    pub fn epoch(&self) -> Instant {
+        self.epoch
+    }
 }
 
 impl Default for SystemClock {
@@ -127,6 +135,8 @@ pub struct StreamRecorder {
     pending_gap_reopen: bool,
     pub ingest_failures: u64,
     pub last_commit_utc_ms: Option<i64>,
+    pub last_observed_utc_ms: Option<i64>,
+    pub last_observed_mono_ms: Option<i64>,
 }
 
 impl StreamRecorder {
@@ -147,6 +157,8 @@ impl StreamRecorder {
             pending_gap_reopen: false,
             ingest_failures: 0,
             last_commit_utc_ms: None,
+            last_observed_utc_ms: None,
+            last_observed_mono_ms: None,
         }
     }
 
@@ -178,21 +190,29 @@ impl StreamRecorder {
         clock: &dyn Clock,
         initial_state: Option<StreamState>,
     ) -> Result<Uuid, IngestError> {
+        self.open_at(storage, clock.mono_ms(), clock.now_utc_ms(), initial_state)
+    }
+
+    pub fn open_at(
+        &mut self,
+        storage: &mut Storage,
+        mono_ms: i64,
+        utc_ms: i64,
+        initial_state: Option<StreamState>,
+    ) -> Result<Uuid, IngestError> {
         if let Some(ref g) = self.open_gen {
             return Ok(g.generation_id);
         }
-        let anchor_utc = clock.now_utc_ms();
-        let anchor_mono = clock.mono_ms();
         let gen_id = storage.open_generation(
             self.stream_id,
             &self.boot_key,
             &self.session_key,
             ClockBasis::Monotonic,
-            anchor_utc,
+            utc_ms,
         )?;
         self.open_gen = Some(OpenGeneration {
             generation_id: gen_id,
-            anchor_mono_ms: anchor_mono,
+            anchor_mono_ms: mono_ms,
             covered_until_offset_ms: 0,
             next_seq: 1,
             pending_cursor_offset_ms: 0,
@@ -200,6 +220,8 @@ impl StreamRecorder {
             pending_spans: Vec::new(),
         });
         self.pending_gap_reopen = false;
+        self.last_observed_utc_ms = Some(utc_ms);
+        self.last_observed_mono_ms = Some(mono_ms);
         Ok(gen_id)
     }
 
@@ -248,13 +270,27 @@ impl StreamRecorder {
             open.pending_cursor_offset_ms = now_offset;
         }
         open.current_state = Some(new_state);
+        self.last_observed_utc_ms = Some(utc_ms);
+        self.last_observed_mono_ms = Some(mono_ms);
 
         self.flush_pending(storage, utc_ms)
     }
 
+    pub fn touch_observed(&mut self, mono_ms: i64, utc_ms: i64) {
+        self.last_observed_mono_ms = Some(mono_ms);
+        self.last_observed_utc_ms = Some(utc_ms);
+    }
+
     pub fn checkpoint(&mut self, storage: &mut Storage, clock: &dyn Clock) -> CheckpointResult {
-        let mono_ms = clock.mono_ms();
-        let utc_ms = clock.now_utc_ms();
+        self.checkpoint_at(storage, clock.mono_ms(), clock.now_utc_ms())
+    }
+
+    pub fn checkpoint_at(
+        &mut self,
+        storage: &mut Storage,
+        mono_ms: i64,
+        utc_ms: i64,
+    ) -> CheckpointResult {
         if self.pending_gap_reopen {
             let carry = self.open_gen.as_ref().and_then(|g| g.current_state.clone());
             self.recover_from_gap(storage, mono_ms, utc_ms, carry);
@@ -285,11 +321,23 @@ impl StreamRecorder {
     }
 
     pub fn close(&mut self, storage: &mut Storage, clock: &dyn Clock, reason: CloseReason) {
+        self.close_at(storage, clock.mono_ms(), clock.now_utc_ms(), reason);
+    }
+
+    /// Close the active generation using the boundary event's occurrence monotonic timestamp
+    /// (conservatively clamped so backwards timestamps never fabricate or corrupt intervals).
+    pub fn close_at(
+        &mut self,
+        storage: &mut Storage,
+        mono_ms: i64,
+        utc_ms: i64,
+        reason: CloseReason,
+    ) {
         if self.open_gen.is_none() {
             return;
         }
         if !self.pending_gap_reopen && reason != CloseReason::Gap {
-            let _ = self.checkpoint(storage, clock);
+            let _ = self.checkpoint_at(storage, mono_ms, utc_ms);
         }
         if let Some(open) = self.open_gen.take() {
             let effective_reason = if self.pending_gap_reopen {
@@ -298,6 +346,15 @@ impl StreamRecorder {
                 reason
             };
             let _ = storage.close_generation(open.generation_id, effective_reason, None);
+            self.pending_gap_reopen = false;
+        }
+    }
+
+    /// Invalidate unsent evidence from the last trusted committed boundary and close with
+    /// `CloseReason::Gap` without extending coverage to the current wall/monotonic clock.
+    pub fn invalidate_and_close_gap(&mut self, storage: &mut Storage) {
+        if let Some(open) = self.open_gen.take() {
+            let _ = storage.close_generation(open.generation_id, CloseReason::Gap, None);
             self.pending_gap_reopen = false;
         }
     }
@@ -655,5 +712,66 @@ mod tests {
         assert_eq!(rows[0].end_utc_ms - rows[0].start_utc_ms, 10_000);
         assert_eq!(rows[1].start_utc_ms - rows[0].end_utc_ms, 30_000);
         assert_eq!(rows[1].end_utc_ms - rows[1].start_utc_ms, 5_000);
+    }
+
+    #[test]
+    fn close_at_uses_occurrence_monotonic_time_and_gap_invalidation_fabricates_nothing() {
+        let (mut storage, stream_id, _dev) = setup();
+        let clock = FakeClock::new(1_796_889_600_000, 1_000);
+        let mut rec = StreamRecorder::new(
+            stream_id,
+            "windows.foreground",
+            StreamKind::Foreground,
+            "b1",
+            "s1",
+        );
+        let g1 = rec
+            .open(
+                &mut storage,
+                &clock,
+                Some(StreamState::observed(
+                    "focused",
+                    Some("code.exe".to_string()),
+                )),
+            )
+            .unwrap();
+
+        // Suppose lock occurred at mono=6_000 (5s after open), but handler processes it at mono=15_000
+        clock.advance(14_000);
+        rec.close_at(&mut storage, 6_000, 1_796_889_605_000, CloseReason::Lock);
+        assert!(!rec.is_open());
+
+        let rows = storage
+            .timeline(1_796_889_600_000, 1_796_889_700_000, None, 100, None)
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].end_utc_ms - rows[0].start_utc_ms, 5_000);
+
+        // Open g2 at 15s, commit 3s, then simulate queue overflow 20s later:
+        // invalidate_and_close_gap MUST NOT fabricate the 20s unverified interval.
+        let g2 = rec
+            .open(
+                &mut storage,
+                &clock,
+                Some(StreamState::observed(
+                    "focused",
+                    Some("code.exe".to_string()),
+                )),
+            )
+            .unwrap();
+        assert_ne!(g1, g2);
+        clock.advance(3_000);
+        rec.checkpoint(&mut storage, &clock);
+        clock.advance(20_000);
+        rec.invalidate_and_close_gap(&mut storage);
+        assert!(!rec.is_open());
+
+        let rows2 = storage
+            .timeline(1_796_889_600_000, 1_796_889_700_000, None, 100, None)
+            .unwrap()
+            .rows;
+        assert_eq!(rows2.len(), 2);
+        assert_eq!(rows2[1].end_utc_ms - rows2[1].start_utc_ms, 3_000);
     }
 }

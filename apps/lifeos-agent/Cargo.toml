@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 chrono.workspace = true
 chrono-tz.workspace = true
+getrandom.workspace = true
+hex.workspace = true
 lifeos-contracts = { path = "../../crates/lifeos-contracts" }
 lifeos-core = { path = "../../crates/lifeos-core" }
 lifeos-desktop = { path = "../../crates/lifeos-desktop" }

@@ -52,4 +52,9 @@ jobs:
       - name: Security audit
         run: cargo audit
       - name: Dependency policy check
-        run: cargo deny check || true
+        run: cargo deny check
+      - name: Browser companion TypeScript build
+        working-directory: integrations/browser
+        run: |
+          npm ci
+          npm run build

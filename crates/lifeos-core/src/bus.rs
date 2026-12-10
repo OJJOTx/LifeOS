@@ -140,6 +140,7 @@ mod tests {
                 aligned_ms: Some(0),
                 target_ms: Some(3_600_000),
                 coverage: Some(1.0),
+                observed_total_ms: Some(0),
             },
             outcomes: SnapshotOutcomes {
                 completed: Some(0),

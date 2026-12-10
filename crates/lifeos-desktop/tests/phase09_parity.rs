@@ -30,6 +30,7 @@ fn demo_snapshot() -> DailySnapshot {
             aligned_ms: Some(6_120_000),
             target_ms: Some(10_800_000),
             coverage: Some(0.92),
+            observed_total_ms: None,
         },
         outcomes: SnapshotOutcomes {
             completed: Some(2),
@@ -265,6 +266,7 @@ fn checks_01_to_22_project_checks() {
         aligned_ms: None,
         target_ms: None,
         coverage: None,
+        observed_total_ms: None,
     };
     assert!(project(&s18, false, false).unwrap().aligned_ms.is_none());
     assert_eq!(dur(None), "—");

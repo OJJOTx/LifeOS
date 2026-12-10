@@ -644,6 +644,8 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "chrono-tz",
+ "getrandom 0.2.17",
+ "hex",
  "lifeos-contracts",
  "lifeos-core",
  "lifeos-desktop",
@@ -673,6 +675,7 @@ dependencies = [
 name = "lifeos-contracts"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "serde",
  "serde_json",
  "sha2",
@@ -741,10 +744,13 @@ dependencies = [
 name = "lifeos-storage"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.2.17",
+ "hex",
  "lifeos-contracts",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "uuid",
 ]

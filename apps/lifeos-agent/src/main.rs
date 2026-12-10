@@ -1,22 +1,30 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod auth;
+mod inbox;
+
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use auth::{
+    ActorRateLimiter, ensure_owner_token, is_priority_ipc_request, is_request_allowed_for_role,
+};
 use chrono::DateTime;
 use chrono_tz::Tz;
+use inbox::{PrioritizedInbox, RecvOutcome};
 use lifeos_contracts::{
     AgentStatus, AutomationDryRunResult, AutomationStatusInfo, CloseReason, Coverage,
-    DailySnapshot, ManualRecord, OutboxRowInfo, OverrideRecord, PayloadMap, Platform, Request,
-    Response, SnapshotFocus, SnapshotHealth, SnapshotOutcomes, SnapshotPrivacy, SnapshotScore,
-    SnapshotStudy, SnapshotTask, StreamKind, StreamStatus, SyncStatusInfo,
-    WallpaperOwnershipRecord, WallpaperStatusInfo, WallpaperTheme,
+    DailySnapshot, ExternalIngestOp, IpcActorInfo, IpcRole, ManualRecord, OutboxRowInfo,
+    OverrideRecord, PayloadMap, Platform, Request, Response, RetentionPolicy, SnapshotFocus,
+    SnapshotHealth, SnapshotOutcomes, SnapshotPrivacy, SnapshotScore, SnapshotStudy, SnapshotTask,
+    StreamKind, StreamStatus, SyncStatusInfo, WallpaperOwnershipRecord, WallpaperStatusInfo,
+    WallpaperTheme,
 };
 use lifeos_core::analytics::{
     self, ManualEntry, PlanInput, Slice, day_bounds, evaluate, unplanned_day,
@@ -40,7 +48,7 @@ use lifeos_windows::{
     ForegroundApp, IDLE_THRESHOLD_MS, InitialSessionState, NativeEvent, PowerSupply,
     ProcessResolver, SingletonGuard, WindowsError, boot_key, computer_name,
     current_foreground_hwnd, current_session_id, current_user_sid_string, hook_drop_count,
-    query_initial_session_state, query_power_supply, query_presence_active,
+    init_monotonic_epoch, query_initial_session_state, query_power_supply, query_presence_active,
     request_message_loop_stop, run_message_loop, show_tray_balloon,
 };
 use serde::{Deserialize, Serialize};
@@ -49,6 +57,8 @@ use uuid::Uuid;
 const MAX_LOG_BYTES: u64 = 1_048_576;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
 const WALLPAPER_CHECK_INTERVAL: Duration = Duration::from_secs(15);
+const BROWSER_FRESHNESS_TTL_MS: i64 = 90_000;
+const LECTURE_FRESHNESS_TTL_MS: i64 = 45_000;
 const DEFAULT_ZONE: &str = "Africa/Cairo";
 
 struct RedactedLogger {
@@ -123,6 +133,7 @@ enum AgentMsg {
     Native(NativeEvent),
     Ipc {
         req: Box<Request>,
+        auth_token: Option<String>,
         reply: SyncSender<Response>,
     },
     SyncHttp {
@@ -132,6 +143,19 @@ enum AgentMsg {
         body: Vec<u8>,
         reply: SyncSender<HttpResponse>,
     },
+}
+
+/// Convert an event's occurrence monotonic time into a conservative `(mono_ms, utc_ms)` pair
+/// bounded by the current monotonic clock so boundary closures reflect occurrence time rather
+/// than delayed processing time.
+fn boundary_times(occ_mono_ms: i64, clock: &dyn Clock) -> (i64, i64) {
+    let now_mono = clock.mono_ms();
+    let now_utc = clock.now_utc_ms();
+    if occ_mono_ms < 0 || occ_mono_ms > now_mono {
+        return (now_mono, now_utc);
+    }
+    let lag_ms = now_mono.saturating_sub(occ_mono_ms);
+    (occ_mono_ms, now_utc.saturating_sub(lag_ms))
 }
 
 fn data_dir() -> PathBuf {
@@ -227,7 +251,7 @@ fn start_mtls_server_for_bind(
     bind_str: &str,
     pki_dir: &Path,
     storage: &Storage,
-    tx_core: SyncSender<AgentMsg>,
+    inbox: PrioritizedInbox<AgentMsg>,
 ) -> Result<(MtlsServerHandle, String), String> {
     let addr: SocketAddr = bind_str
         .parse()
@@ -245,16 +269,16 @@ fn start_mtls_server_for_bind(
     let handler = Arc::new(
         move |method: &str, path: &str, peer: Option<&PeerAuth>, body: &[u8]| {
             let (reply_tx, reply_rx) = sync_channel(1);
-            if tx_core
-                .try_send(AgentMsg::SyncHttp {
+            if !inbox.try_send_normal(
+                AgentMsg::SyncHttp {
                     method: method.to_string(),
                     path: path.to_string(),
                     peer: peer.cloned(),
                     body: body.to_vec(),
                     reply: reply_tx,
-                })
-                .is_err()
-            {
+                },
+                false,
+            ) {
                 return HttpResponse::bad_request("agent busy");
             }
             reply_rx
@@ -296,11 +320,11 @@ struct V2Runtime<'a> {
     sync_cfg: &'a mut SyncConfig,
     mtls_srv: &'a mut Option<MtlsServerHandle>,
     srv_fp: &'a mut Option<String>,
-    tx_core: &'a SyncSender<AgentMsg>,
+    inbox: &'a PrioritizedInbox<AgentMsg>,
     pause_state: &'a PausedSetting,
     wallpaper_privacy: bool,
-    browser_seen: bool,
-    lecture_seen: bool,
+    browser_health: &'a str,
+    lecture_health: &'a str,
 }
 
 fn handle_v2_ipc_request(req: Request, v2: V2Runtime<'_>) -> Response {
@@ -329,8 +353,7 @@ fn handle_v2_ipc_request(req: Request, v2: V2Runtime<'_>) -> Response {
             if let Some(old) = v2.mtls_srv.take() {
                 old.stop();
             }
-            match start_mtls_server_for_bind(&bind_addr, v2.pki_dir, v2.storage, v2.tx_core.clone())
-            {
+            match start_mtls_server_for_bind(&bind_addr, v2.pki_dir, v2.storage, v2.inbox.clone()) {
                 Ok((srv, fp)) => {
                     let bound = srv.addr().to_string();
                     *v2.mtls_srv = Some(srv);
@@ -679,8 +702,8 @@ fn handle_v2_ipc_request(req: Request, v2: V2Runtime<'_>) -> Response {
                 &v2.bus,
                 v2.pause_state,
                 v2.wallpaper_privacy,
-                v2.browser_seen,
-                v2.lecture_seen,
+                v2.browser_health,
+                v2.lecture_health,
             );
             Response::Error {
                 code: "UNREACHABLE".to_string(),
@@ -745,8 +768,8 @@ fn handle_sync_http(
                 SnapshotRuntime {
                     paused: v2.pause_state.paused,
                     wallpaper_privacy: v2.wallpaper_privacy,
-                    browser_seen: v2.browser_seen,
-                    lecture_seen: v2.lecture_seen,
+                    browser_health: v2.browser_health.to_string(),
+                    lecture_health: v2.lecture_health.to_string(),
                 },
             ) {
                 Ok(snap) => HttpResponse::ok_json(serde_json::to_vec(&snap).unwrap_or_default()),
@@ -843,10 +866,26 @@ fn load_active_rules(storage: &Storage) -> (u64, RuleConfig) {
     (starter.version, starter)
 }
 
-fn foreground_state_from_app(app: ForegroundApp) -> StreamState {
+fn foreground_state_from_app(app: ForegroundApp, rules: &RuleConfig) -> StreamState {
     match app {
-        ForegroundApp::App(name) => StreamState::observed("focused", Some(name)),
+        ForegroundApp::App(name) => {
+            if rules.is_app_excluded(&name) {
+                StreamState::gap(Coverage::Redacted, "excluded_app")
+            } else {
+                StreamState::observed("focused", Some(name))
+            }
+        }
         ForegroundApp::Unknown { reason } => StreamState::gap(Coverage::Unknown, reason),
+    }
+}
+
+fn source_freshness_label(rec: &StreamRecorder, now_mono_ms: i64, ttl_ms: i64) -> String {
+    match rec.last_observed_mono_ms {
+        Some(last_m) if rec.is_open() && now_mono_ms.saturating_sub(last_m) <= ttl_ms => {
+            "available".to_string()
+        }
+        Some(_) => "stale".to_string(),
+        None => "unknown".to_string(),
     }
 }
 
@@ -889,8 +928,8 @@ fn today_local_date(now_utc_ms: i64, zone: &str) -> String {
 struct SnapshotRuntime {
     paused: bool,
     wallpaper_privacy: bool,
-    browser_seen: bool,
-    lecture_seen: bool,
+    browser_health: String,
+    lecture_health: String,
 }
 
 fn build_daily_snapshot(
@@ -991,14 +1030,15 @@ fn build_daily_snapshot(
                 )
             }
             None => {
-                let _unplanned =
+                let unplanned =
                     unplanned_day(&slices, day_start, eval_end, None).map_err(|e| e.to_string())?;
+                let observed_ms = unplanned.raw.evidence_qualified_ms;
                 (
                     "no_plan".to_string(),
                     0,
                     None,
                     None,
-                    None,
+                    (observed_ms > 0).then_some(1.0),
                     None,
                     None,
                     SnapshotScore {
@@ -1045,6 +1085,15 @@ fn build_daily_snapshot(
             aligned_ms,
             target_ms,
             coverage,
+            observed_total_ms: Some(
+                slices
+                    .iter()
+                    .filter(|s| {
+                        s.category != "unknown" && s.category != "idle" && s.category != "private"
+                    })
+                    .map(|s| (s.end - s.start).max(0))
+                    .sum(),
+            ),
         },
         outcomes: SnapshotOutcomes { completed, planned },
         focus: SnapshotFocus {
@@ -1054,18 +1103,8 @@ fn build_daily_snapshot(
         },
         health: SnapshotHealth {
             desktop: if rt.paused { "paused" } else { "available" }.to_string(),
-            browser: if rt.browser_seen {
-                "available"
-            } else {
-                "unknown"
-            }
-            .to_string(),
-            student_tracker: if rt.lecture_seen {
-                "available"
-            } else {
-                "unknown"
-            }
-            .to_string(),
+            browser: rt.browser_health,
+            student_tracker: rt.lecture_health,
             android: android_health.to_string(),
         },
         wallpaper_tasks,
@@ -1182,6 +1221,8 @@ fn refresh_native_wallpapers(
             last_applied_path: st.last.clone(),
             owned: st.owned,
             updated_utc_ms: snap.as_of_ms,
+            pending_path: None,
+            restore_error: None,
         });
     }
 
@@ -1367,8 +1408,16 @@ fn main() {
     let mut mtls_srv: Option<MtlsServerHandle> = None;
     let mut srv_fp: Option<String> = None;
     let mut bus = EventBus::new(Uuid::new_v4());
-    let mut browser_seen = false;
-    let mut lecture_seen = false;
+    let mut active_rules = load_active_rules(&storage).1;
+    let mut rate_limiter = ActorRateLimiter::new();
+    let mut gap_recoveries: u64 = 0;
+
+    if let Err(e) = ensure_owner_token(&mut storage, &dir, now_utc) {
+        logger.log(now_utc, &format!("fatal owner ipc token init error: {e}"));
+        std::process::exit(1);
+    }
+
+    init_monotonic_epoch(clock.epoch());
 
     let (init_sess_state, mut session_unlocked) =
         session_state_from_initial(query_initial_session_state());
@@ -1382,48 +1431,56 @@ fn main() {
     let mut resolver = ProcessResolver::new();
     let mut suspended = false;
     if session_unlocked && !pause_state.paused {
-        let fg_init = foreground_state_from_app(resolver.resolve_hwnd(current_foreground_hwnd()));
+        let fg_init = foreground_state_from_app(
+            resolver.resolve_hwnd(current_foreground_hwnd()),
+            &active_rules,
+        );
         let _ = fg_rec.open(&mut storage, &clock, Some(fg_init));
         let pr_init = presence_state(query_presence_active(IDLE_THRESHOLD_MS));
         let _ = pr_rec.open(&mut storage, &clock, Some(pr_init));
     }
 
-    let (tx_core, rx_core) = sync_channel::<AgentMsg>(1024);
+    let inbox = PrioritizedInbox::<AgentMsg>::new(256, 1024);
 
-    let tx_ipc = tx_core.clone();
-    let pipe_server = match PipeServerHandle::start(&sid, session_id, move |req| {
-        let (reply_tx, reply_rx) = sync_channel(1);
-        if tx_ipc
-            .try_send(AgentMsg::Ipc {
+    let ipc_inbox = inbox.clone();
+    let pipe_server =
+        match PipeServerHandle::start_with_auth(&sid, session_id, move |req, auth_token| {
+            let (reply_tx, reply_rx) = sync_channel(1);
+            let msg = AgentMsg::Ipc {
                 req: Box::new(req.clone()),
+                auth_token: auth_token.map(str::to_string),
                 reply: reply_tx,
-            })
-            .is_err()
-        {
-            return Response::Error {
-                code: "BUSY".to_string(),
-                message: "agent queue busy".to_string(),
             };
-        }
-        match reply_rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(resp) => resp,
-            Err(_) => Response::Error {
-                code: "TIMEOUT".to_string(),
-                message: "core response timeout".to_string(),
-            },
-        }
-    }) {
-        Ok(srv) => srv,
-        Err(e) => {
-            logger.log(clock.now_utc_ms(), &format!("fatal pipe bind error: {e}"));
-            std::process::exit(1);
-        }
-    };
+            let sent = if is_priority_ipc_request(req) {
+                ipc_inbox.try_send_priority(msg)
+            } else {
+                ipc_inbox.try_send_normal(msg, false)
+            };
+            if !sent {
+                return Response::Error {
+                    code: "BUSY".to_string(),
+                    message: "agent queue busy".to_string(),
+                };
+            }
+            match reply_rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(resp) => resp,
+                Err(_) => Response::Error {
+                    code: "TIMEOUT".to_string(),
+                    message: "core response timeout".to_string(),
+                },
+            }
+        }) {
+            Ok(srv) => srv,
+            Err(e) => {
+                logger.log(clock.now_utc_ms(), &format!("fatal pipe bind error: {e}"));
+                std::process::exit(1);
+            }
+        };
 
     if sync_cfg.enabled
         && let Some(ref bind_addr) = sync_cfg.bind_addr
     {
-        match start_mtls_server_for_bind(bind_addr, &pki_dir, &storage, tx_core.clone()) {
+        match start_mtls_server_for_bind(bind_addr, &pki_dir, &storage, inbox.clone()) {
             Ok((srv, fp)) => {
                 mtls_srv = Some(srv);
                 srv_fp = Some(fp);
@@ -1434,12 +1491,17 @@ fn main() {
         }
     }
 
-    let tx_win = tx_core.clone();
+    let win_inbox = inbox.clone();
     let msg_thread = std::thread::Builder::new()
         .name("lifeos-win32-loop".to_string())
         .spawn(move || {
-            let sink =
-                Arc::new(move |ev: NativeEvent| tx_win.try_send(AgentMsg::Native(ev)).is_ok());
+            let sink = Arc::new(move |ev: NativeEvent| {
+                if ev.is_priority() {
+                    win_inbox.try_send_priority(AgentMsg::Native(ev))
+                } else {
+                    win_inbox.try_send_normal(AgentMsg::Native(ev), true)
+                }
+            });
             if let Err(e) = run_message_loop(sink) {
                 let _ = e;
             }
@@ -1449,7 +1511,7 @@ fn main() {
     logger.log(
         clock.now_utc_ms(),
         &format!(
-            "started v2 pid={} sqlite={} paused={} sync_enabled={}",
+            "started v3 pid={} sqlite={} paused={} sync_enabled={}",
             std::process::id(),
             Storage::sqlite_version(),
             pause_state.paused,
@@ -1466,100 +1528,34 @@ fn main() {
     let mut end_session_done: Option<Arc<(Mutex<bool>, Condvar)>> = None;
 
     loop {
-        match rx_core.recv_timeout(Duration::from_secs(1)) {
-            Ok(AgentMsg::Native(ev)) => match ev {
-                NativeEvent::ForegroundHwnd { hwnd, mono_ms } => {
-                    if session_unlocked && !pause_state.paused && !suspended {
-                        let st = foreground_state_from_app(resolver.resolve_hwnd(hwnd));
-                        fg_rec.set_state_at(&mut storage, mono_ms, clock.now_utc_ms(), st);
+        match inbox.recv_timeout(Duration::from_secs(1)) {
+            RecvOutcome::GapRecovery => {
+                gap_recoveries += 1;
+                let now_utc = clock.now_utc_ms();
+                logger.log(
+                    now_utc,
+                    "queue overflow: invalidating unverified evidence, closing with gap, re-querying OS state",
+                );
+                fg_rec.invalidate_and_close_gap(&mut storage);
+                pr_rec.invalidate_and_close_gap(&mut storage);
+                let (init_s, unlocked) = session_state_from_initial(query_initial_session_state());
+                session_unlocked = unlocked;
+                if !suspended {
+                    if sess_rec.is_open() {
+                        sess_rec.set_state(&mut storage, &clock, init_s);
+                    } else {
+                        let _ = sess_rec.open(&mut storage, &clock, Some(init_s));
                     }
-                }
-                NativeEvent::Presence { active, mono_ms } => {
-                    if session_unlocked && !pause_state.paused && !suspended {
-                        pr_rec.set_state_at(
-                            &mut storage,
-                            mono_ms,
-                            clock.now_utc_ms(),
-                            presence_state(active),
-                        );
+                    let pwr_s = power_state(query_power_supply());
+                    if pwr_rec.is_open() {
+                        pwr_rec.set_state(&mut storage, &clock, pwr_s);
+                    } else {
+                        let _ = pwr_rec.open(&mut storage, &clock, Some(pwr_s));
                     }
-                }
-                NativeEvent::SessionLocked { .. } => {
-                    session_unlocked = false;
-                    fg_rec.close(&mut storage, &clock, CloseReason::Lock);
-                    pr_rec.close(&mut storage, &clock, CloseReason::Lock);
-                    br_rec.close(&mut storage, &clock, CloseReason::Lock);
-                    lec_rec.close(&mut storage, &clock, CloseReason::Lock);
-                    sess_rec.set_state(&mut storage, &clock, StreamState::observed("locked", None));
-                    logger.log(clock.now_utc_ms(), "boundary: session locked");
-                }
-                NativeEvent::SessionDisconnected { .. } | NativeEvent::SessionLogoff { .. } => {
-                    session_unlocked = false;
-                    fg_rec.close(&mut storage, &clock, CloseReason::Disconnect);
-                    pr_rec.close(&mut storage, &clock, CloseReason::Disconnect);
-                    br_rec.close(&mut storage, &clock, CloseReason::Disconnect);
-                    lec_rec.close(&mut storage, &clock, CloseReason::Disconnect);
-                    sess_rec.set_state(
-                        &mut storage,
-                        &clock,
-                        StreamState::observed("disconnected", None),
-                    );
-                    logger.log(clock.now_utc_ms(), "boundary: session disconnected/logoff");
-                }
-                NativeEvent::SessionUnlocked { .. } | NativeEvent::SessionConnected { .. } => {
-                    session_unlocked = true;
-                    if !suspended {
-                        if sess_rec.is_open() {
-                            sess_rec.set_state(
-                                &mut storage,
-                                &clock,
-                                StreamState::observed("unlocked", None),
-                            );
-                        } else {
-                            let _ = sess_rec.open(
-                                &mut storage,
-                                &clock,
-                                Some(StreamState::observed("unlocked", None)),
-                            );
-                        }
-                        if !pause_state.paused {
-                            let fg_init = foreground_state_from_app(
-                                resolver.resolve_hwnd(current_foreground_hwnd()),
-                            );
-                            let _ = fg_rec.open(&mut storage, &clock, Some(fg_init));
-                            let _ = pr_rec.open(
-                                &mut storage,
-                                &clock,
-                                Some(presence_state(query_presence_active(IDLE_THRESHOLD_MS))),
-                            );
-                        }
-                    }
-                    logger.log(clock.now_utc_ms(), "boundary: session unlocked/connected");
-                }
-                NativeEvent::PowerSuspend { .. } => {
-                    suspended = true;
-                    fg_rec.close(&mut storage, &clock, CloseReason::Suspend);
-                    pr_rec.close(&mut storage, &clock, CloseReason::Suspend);
-                    br_rec.close(&mut storage, &clock, CloseReason::Suspend);
-                    lec_rec.close(&mut storage, &clock, CloseReason::Suspend);
-                    sess_rec.close(&mut storage, &clock, CloseReason::Suspend);
-                    pwr_rec.close(&mut storage, &clock, CloseReason::Suspend);
-                    logger.log(clock.now_utc_ms(), "boundary: power suspend");
-                }
-                NativeEvent::PowerResume { .. } => {
-                    suspended = false;
-                    let (init_s, unlocked) =
-                        session_state_from_initial(query_initial_session_state());
-                    session_unlocked = unlocked;
-                    let _ = sess_rec.open(&mut storage, &clock, Some(init_s));
-                    let _ = pwr_rec.open(
-                        &mut storage,
-                        &clock,
-                        Some(power_state(query_power_supply())),
-                    );
                     if session_unlocked && !pause_state.paused {
                         let fg_init = foreground_state_from_app(
                             resolver.resolve_hwnd(current_foreground_hwnd()),
+                            &active_rules,
                         );
                         let _ = fg_rec.open(&mut storage, &clock, Some(fg_init));
                         let _ = pr_rec.open(
@@ -1568,16 +1564,135 @@ fn main() {
                             Some(presence_state(query_presence_active(IDLE_THRESHOLD_MS))),
                         );
                     }
-                    logger.log(clock.now_utc_ms(), "boundary: power resume");
+                }
+            }
+            RecvOutcome::Msg(AgentMsg::Native(ev)) => match ev {
+                NativeEvent::ForegroundHwnd { hwnd, mono_ms } => {
+                    if session_unlocked && !pause_state.paused && !suspended {
+                        let (occ_m, occ_u) = boundary_times(mono_ms, &clock);
+                        let st =
+                            foreground_state_from_app(resolver.resolve_hwnd(hwnd), &active_rules);
+                        fg_rec.set_state_at(&mut storage, occ_m, occ_u, st);
+                    }
+                }
+                NativeEvent::Presence { active, mono_ms } => {
+                    if session_unlocked && !pause_state.paused && !suspended {
+                        let (occ_m, occ_u) = boundary_times(mono_ms, &clock);
+                        pr_rec.set_state_at(&mut storage, occ_m, occ_u, presence_state(active));
+                    }
+                }
+                NativeEvent::SessionLocked { mono_ms } => {
+                    session_unlocked = false;
+                    let (occ_m, occ_u) = boundary_times(mono_ms, &clock);
+                    fg_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Lock);
+                    pr_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Lock);
+                    br_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Lock);
+                    lec_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Lock);
+                    sess_rec.set_state_at(
+                        &mut storage,
+                        occ_m,
+                        occ_u,
+                        StreamState::observed("locked", None),
+                    );
+                    wp_force_refresh = true;
+                    logger.log(occ_u, "boundary: session locked");
+                }
+                NativeEvent::SessionDisconnected { mono_ms }
+                | NativeEvent::SessionLogoff { mono_ms } => {
+                    session_unlocked = false;
+                    let (occ_m, occ_u) = boundary_times(mono_ms, &clock);
+                    fg_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Disconnect);
+                    pr_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Disconnect);
+                    br_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Disconnect);
+                    lec_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Disconnect);
+                    sess_rec.set_state_at(
+                        &mut storage,
+                        occ_m,
+                        occ_u,
+                        StreamState::observed("disconnected", None),
+                    );
+                    logger.log(occ_u, "boundary: session disconnected/logoff");
+                }
+                NativeEvent::SessionUnlocked { mono_ms }
+                | NativeEvent::SessionConnected { mono_ms } => {
+                    session_unlocked = true;
+                    let (occ_m, occ_u) = boundary_times(mono_ms, &clock);
+                    if !suspended {
+                        if sess_rec.is_open() {
+                            sess_rec.set_state_at(
+                                &mut storage,
+                                occ_m,
+                                occ_u,
+                                StreamState::observed("unlocked", None),
+                            );
+                        } else {
+                            let _ = sess_rec.open_at(
+                                &mut storage,
+                                occ_m,
+                                occ_u,
+                                Some(StreamState::observed("unlocked", None)),
+                            );
+                        }
+                        if !pause_state.paused {
+                            let fg_init = foreground_state_from_app(
+                                resolver.resolve_hwnd(current_foreground_hwnd()),
+                                &active_rules,
+                            );
+                            let _ = fg_rec.open_at(&mut storage, occ_m, occ_u, Some(fg_init));
+                            let _ = pr_rec.open_at(
+                                &mut storage,
+                                occ_m,
+                                occ_u,
+                                Some(presence_state(query_presence_active(IDLE_THRESHOLD_MS))),
+                            );
+                        }
+                    }
+                    wp_force_refresh = true;
+                    logger.log(occ_u, "boundary: session unlocked/connected");
+                }
+                NativeEvent::PowerSuspend { mono_ms } => {
+                    suspended = true;
+                    let (occ_m, occ_u) = boundary_times(mono_ms, &clock);
+                    fg_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Suspend);
+                    pr_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Suspend);
+                    br_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Suspend);
+                    lec_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Suspend);
+                    sess_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Suspend);
+                    pwr_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Suspend);
+                    logger.log(occ_u, "boundary: power suspend");
+                }
+                NativeEvent::PowerResume { mono_ms } => {
+                    suspended = false;
+                    let (occ_m, occ_u) = boundary_times(mono_ms, &clock);
+                    let (init_s, unlocked) =
+                        session_state_from_initial(query_initial_session_state());
+                    session_unlocked = unlocked;
+                    let _ = sess_rec.open_at(&mut storage, occ_m, occ_u, Some(init_s));
+                    let _ = pwr_rec.open_at(
+                        &mut storage,
+                        occ_m,
+                        occ_u,
+                        Some(power_state(query_power_supply())),
+                    );
+                    if session_unlocked && !pause_state.paused {
+                        let fg_init = foreground_state_from_app(
+                            resolver.resolve_hwnd(current_foreground_hwnd()),
+                            &active_rules,
+                        );
+                        let _ = fg_rec.open_at(&mut storage, occ_m, occ_u, Some(fg_init));
+                        let _ = pr_rec.open_at(
+                            &mut storage,
+                            occ_m,
+                            occ_u,
+                            Some(presence_state(query_presence_active(IDLE_THRESHOLD_MS))),
+                        );
+                    }
+                    logger.log(occ_u, "boundary: power resume");
                 }
                 NativeEvent::PowerSupplyChanged { supply, mono_ms } => {
                     if !suspended {
-                        pwr_rec.set_state_at(
-                            &mut storage,
-                            mono_ms,
-                            clock.now_utc_ms(),
-                            power_state(supply),
-                        );
+                        let (occ_m, occ_u) = boundary_times(mono_ms, &clock);
+                        pwr_rec.set_state_at(&mut storage, occ_m, occ_u, power_state(supply));
                     }
                 }
                 NativeEvent::TrayPause15m => {
@@ -1602,6 +1717,7 @@ fn main() {
                     if session_unlocked && !suspended {
                         let fg_init = foreground_state_from_app(
                             resolver.resolve_hwnd(current_foreground_hwnd()),
+                            &active_rules,
                         );
                         let _ = fg_rec.open(&mut storage, &clock, Some(fg_init));
                         let _ = pr_rec.open(
@@ -1622,6 +1738,10 @@ fn main() {
                         now,
                         &format!("tray: wallpaper privacy={}", wp_cfg.privacy_hidden),
                     );
+                    let now_mono = clock.mono_ms();
+                    let br_h = source_freshness_label(&br_rec, now_mono, BROWSER_FRESHNESS_TTL_MS);
+                    let lec_h =
+                        source_freshness_label(&lec_rec, now_mono, LECTURE_FRESHNESS_TTL_MS);
                     if wp_cfg.enabled
                         && let Ok(snap) = build_daily_snapshot(
                             &storage,
@@ -1631,8 +1751,8 @@ fn main() {
                             SnapshotRuntime {
                                 paused: pause_state.paused,
                                 wallpaper_privacy: wp_cfg.privacy_hidden,
-                                browser_seen,
-                                lecture_seen,
+                                browser_health: br_h,
+                                lecture_health: lec_h,
                             },
                         )
                     {
@@ -1642,7 +1762,7 @@ fn main() {
                             &wp_cfg,
                             &snap,
                             &mut wp_gate,
-                            clock.mono_ms(),
+                            now_mono,
                             &dir,
                             true,
                         ) {
@@ -1662,612 +1782,658 @@ fn main() {
                     break;
                 }
             },
-            Ok(AgentMsg::Ipc { req, reply }) => match *req {
-                Request::Health { integrity_check } => {
-                    let resp = match storage.health(integrity_check) {
-                        Ok(h) => Response::Health(h),
-                        Err(e) => Response::Error {
-                            code: e.code().to_string(),
-                            message: e.to_string(),
-                        },
-                    };
-                    let _ = reply.send(resp);
-                }
-                Request::Status => {
-                    let status = build_status(
-                        &pause_state,
-                        &[&fg_rec, &pr_rec, &sess_rec, &pwr_rec, &br_rec, &lec_rec],
-                    );
-                    let _ = reply.send(Response::Status(status));
-                }
-                Request::Pause { minutes } => {
-                    let now = clock.now_utc_ms();
-                    let until = minutes.map(|m| now + (m as i64) * 60_000);
-                    pause_state = PausedSetting {
-                        paused: true,
-                        until_utc_ms: until,
-                    };
-                    save_paused_setting(&mut storage, &pause_state, now);
-                    fg_rec.close(&mut storage, &clock, CloseReason::Pause);
-                    pr_rec.close(&mut storage, &clock, CloseReason::Pause);
-                    br_rec.close(&mut storage, &clock, CloseReason::Pause);
-                    lec_rec.close(&mut storage, &clock, CloseReason::Pause);
-                    bus.publish_event(BusEvent::CapturePaused { paused: true });
-                    wp_force_refresh = true;
-                    logger.log(now, "ipc: capture paused");
-                    let _ = reply.send(Response::Ack {
-                        ok: true,
-                        message: "paused".to_string(),
+            RecvOutcome::Msg(AgentMsg::Ipc {
+                req,
+                auth_token,
+                reply,
+            }) => {
+                let now_auth = clock.now_utc_ms();
+                let actor_opt: Option<IpcActorInfo> = auth_token
+                    .as_deref()
+                    .and_then(|t| storage.verify_ipc_token(t, now_auth).ok().flatten());
+                let Some(actor) = actor_opt else {
+                    let _ = reply.send(Response::Error {
+                        code: "UNAUTHORIZED".to_string(),
+                        message: "missing, invalid, or revoked IPC actor token".to_string(),
                     });
+                    continue;
+                };
+                if !is_request_allowed_for_role(actor.role, &req) {
+                    let _ = reply.send(Response::Error {
+                        code: "FORBIDDEN_SCOPE".to_string(),
+                        message: format!(
+                            "actor role '{}' is not authorized for this request",
+                            actor.role.as_str()
+                        ),
+                    });
+                    continue;
                 }
-                Request::Resume => {
-                    let now = clock.now_utc_ms();
-                    pause_state = PausedSetting::default();
-                    save_paused_setting(&mut storage, &pause_state, now);
-                    if session_unlocked && !suspended {
-                        let fg_init = foreground_state_from_app(
-                            resolver.resolve_hwnd(current_foreground_hwnd()),
-                        );
-                        let _ = fg_rec.open(&mut storage, &clock, Some(fg_init));
-                        let _ = pr_rec.open(
-                            &mut storage,
-                            &clock,
-                            Some(presence_state(query_presence_active(IDLE_THRESHOLD_MS))),
-                        );
+                if !rate_limiter.allow(&actor.actor_id, actor.role, &req) {
+                    let _ = reply.send(Response::Error {
+                        code: "RATE_LIMITED".to_string(),
+                        message: "actor rate limit exceeded".to_string(),
+                    });
+                    continue;
+                }
+
+                match *req {
+                    Request::Health { integrity_check } => {
+                        let resp = match storage.health(integrity_check) {
+                            Ok(h) => Response::Health(h),
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
                     }
-                    bus.publish_event(BusEvent::CapturePaused { paused: false });
-                    wp_force_refresh = true;
-                    logger.log(now, "ipc: capture resumed");
-                    let _ = reply.send(Response::Ack {
-                        ok: true,
-                        message: "resumed".to_string(),
-                    });
-                }
-                Request::Stop => {
-                    logger.log(clock.now_utc_ms(), "ipc: stop requested");
-                    let _ = reply.send(Response::Ack {
-                        ok: true,
-                        message: "stopping".to_string(),
-                    });
-                    break;
-                }
-                Request::Timeline {
-                    from_utc_ms,
-                    to_utc_ms,
-                    kind,
-                    limit,
-                    after_interval_id,
-                } => {
-                    let resp = match storage.timeline(
+                    Request::Status => {
+                        let now_u = clock.now_utc_ms();
+                        let now_m = clock.mono_ms();
+                        let ext_sources = storage
+                            .list_external_sources(now_u, BROWSER_FRESHNESS_TTL_MS)
+                            .unwrap_or_default();
+                        let status = build_status(
+                            &pause_state,
+                            &[&fg_rec, &pr_rec, &sess_rec, &pwr_rec, &br_rec, &lec_rec],
+                            now_m,
+                            inbox.telemetry_drops(),
+                            gap_recoveries,
+                            ext_sources,
+                        );
+                        let _ = reply.send(Response::Status(status));
+                    }
+                    Request::Pause { minutes } => {
+                        let now = clock.now_utc_ms();
+                        let until = minutes.map(|m| now + (m as i64) * 60_000);
+                        pause_state = PausedSetting {
+                            paused: true,
+                            until_utc_ms: until,
+                        };
+                        save_paused_setting(&mut storage, &pause_state, now);
+                        fg_rec.close(&mut storage, &clock, CloseReason::Pause);
+                        pr_rec.close(&mut storage, &clock, CloseReason::Pause);
+                        br_rec.close(&mut storage, &clock, CloseReason::Pause);
+                        lec_rec.close(&mut storage, &clock, CloseReason::Pause);
+                        bus.publish_event(BusEvent::CapturePaused { paused: true });
+                        wp_force_refresh = true;
+                        logger.log(now, "ipc: capture paused");
+                        let _ = reply.send(Response::Ack {
+                            ok: true,
+                            message: "paused".to_string(),
+                        });
+                    }
+                    Request::Resume => {
+                        let now = clock.now_utc_ms();
+                        pause_state = PausedSetting::default();
+                        save_paused_setting(&mut storage, &pause_state, now);
+                        if session_unlocked && !suspended {
+                            let fg_init = foreground_state_from_app(
+                                resolver.resolve_hwnd(current_foreground_hwnd()),
+                                &active_rules,
+                            );
+                            let _ = fg_rec.open(&mut storage, &clock, Some(fg_init));
+                            let _ = pr_rec.open(
+                                &mut storage,
+                                &clock,
+                                Some(presence_state(query_presence_active(IDLE_THRESHOLD_MS))),
+                            );
+                        }
+                        bus.publish_event(BusEvent::CapturePaused { paused: false });
+                        wp_force_refresh = true;
+                        logger.log(now, "ipc: capture resumed");
+                        let _ = reply.send(Response::Ack {
+                            ok: true,
+                            message: "resumed".to_string(),
+                        });
+                    }
+                    Request::Stop => {
+                        logger.log(clock.now_utc_ms(), "ipc: stop requested");
+                        let _ = reply.send(Response::Ack {
+                            ok: true,
+                            message: "stopping".to_string(),
+                        });
+                        break;
+                    }
+                    Request::Timeline {
                         from_utc_ms,
                         to_utc_ms,
                         kind,
                         limit,
                         after_interval_id,
-                    ) {
-                        Ok(page) => Response::Timeline(page),
-                        Err(e) => Response::Error {
-                            code: e.code().to_string(),
-                            message: e.to_string(),
-                        },
-                    };
-                    let _ = reply.send(resp);
-                }
-                Request::Backup { path } => {
-                    let resp = match storage.backup_to(Path::new(&path)) {
-                        Ok(integrity_ok) => Response::BackupResult { path, integrity_ok },
-                        Err(e) => Response::Error {
-                            code: e.code().to_string(),
-                            message: e.to_string(),
-                        },
-                    };
-                    let _ = reply.send(resp);
-                }
-                Request::Export {
-                    from_utc_ms,
-                    to_utc_ms,
-                    path,
-                } => {
-                    let resp = match storage.export_jsonl(from_utc_ms, to_utc_ms, Path::new(&path))
-                    {
-                        Ok((intervals_exported, markers_exported)) => Response::ExportResult {
-                            path,
-                            intervals_exported,
-                            markers_exported,
-                        },
-                        Err(e) => Response::Error {
-                            code: e.code().to_string(),
-                            message: e.to_string(),
-                        },
-                    };
-                    let _ = reply.send(resp);
-                }
-                Request::IngestBrowser {
-                    browser_family,
-                    profile_id: _,
-                    window_focused,
-                    coverage,
-                    domain,
-                    route_key,
-                    rule_version,
-                    media_playing,
-                    progress_observed,
-                    page_visible,
-                    reason,
-                    timestamp_utc_ms: _,
-                } => {
-                    if !session_unlocked || pause_state.paused || suspended {
-                        let _ = reply.send(Response::Ack {
-                            ok: true,
-                            message: "ignored_while_paused_or_locked".to_string(),
-                        });
-                    } else {
-                        browser_seen = true;
-                        let st = if matches!(
-                            coverage,
-                            Coverage::Unknown | Coverage::Redacted | Coverage::Unavailable
+                    } => {
+                        let resp = match storage.timeline(
+                            from_utc_ms,
+                            to_utc_ms,
+                            kind,
+                            limit,
+                            after_interval_id,
                         ) {
-                            StreamState::gap(
-                                coverage,
-                                reason.unwrap_or_else(|| "privacy".to_string()),
-                            )
+                            Ok(page) => Response::Timeline(page),
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::Backup { path } => {
+                        let resp = match storage.backup_to(Path::new(&path)) {
+                            Ok(integrity_ok) => Response::BackupResult { path, integrity_ok },
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::Export {
+                        from_utc_ms,
+                        to_utc_ms,
+                        path,
+                    } => {
+                        let resp =
+                            match storage.export_jsonl(from_utc_ms, to_utc_ms, Path::new(&path)) {
+                                Ok((intervals_exported, markers_exported)) => {
+                                    Response::ExportResult {
+                                        path,
+                                        intervals_exported,
+                                        markers_exported,
+                                    }
+                                }
+                                Err(e) => Response::Error {
+                                    code: e.code().to_string(),
+                                    message: e.to_string(),
+                                },
+                            };
+                        let _ = reply.send(resp);
+                    }
+                    Request::IngestBrowser {
+                        browser_family,
+                        profile_id,
+                        window_focused,
+                        coverage,
+                        domain,
+                        route_key,
+                        rule_version,
+                        media_playing,
+                        progress_observed,
+                        page_visible,
+                        reason,
+                        timestamp_utc_ms,
+                    } => {
+                        if !session_unlocked || pause_state.paused || suspended {
+                            let _ = reply.send(Response::Ack {
+                                ok: true,
+                                message: "ignored_while_paused_or_locked".to_string(),
+                            });
                         } else {
-                            let mut payload: PayloadMap = BTreeMap::new();
-                            payload.insert(
-                                "browser_app".to_string(),
-                                serde_json::json!(browser_family),
-                            );
-                            payload.insert(
-                                "window_focused".to_string(),
-                                serde_json::json!(window_focused),
-                            );
-                            payload
-                                .insert("match_status".to_string(), serde_json::json!("matched"));
-                            if let Some(d) = domain {
-                                payload.insert("domain".to_string(), serde_json::json!(d));
-                            }
-                            if let Some(rk) = route_key {
-                                payload.insert("route_key".to_string(), serde_json::json!(rk));
-                            }
-                            payload.insert(
-                                "rule_version".to_string(),
-                                serde_json::json!(rule_version),
-                            );
-                            if media_playing {
-                                payload
-                                    .insert("media_playing".to_string(), serde_json::json!(true));
-                            }
-                            if progress_observed {
-                                payload.insert(
-                                    "progress_observed".to_string(),
-                                    serde_json::json!(true),
-                                );
-                            }
-                            if page_visible {
-                                payload.insert("page_visible".to_string(), serde_json::json!(true));
-                            }
-                            StreamState {
+                            let now_utc = clock.now_utc_ms();
+                            let now_mono = clock.mono_ms();
+                            let age_ms = now_utc.saturating_sub(timestamp_utc_ms);
+                            let os_fg = fg_rec
+                                .current_state()
+                                .and_then(|s| s.subject_key.as_deref())
+                                .map(|s| context::normalize_app_subject(s).into_owned());
+                            let match_status = if age_ms > BROWSER_FRESHNESS_TTL_MS {
+                                "stale"
+                            } else if !window_focused {
+                                "unfocused"
+                            } else if os_fg.as_deref() == Some(browser_family.as_str()) {
+                                "matched"
+                            } else {
+                                "unmatched"
+                            };
+                            let st = if matches!(
                                 coverage,
-                                state_key: Some("focused_tab".to_string()),
-                                subject_key: None,
+                                Coverage::Unknown | Coverage::Redacted | Coverage::Unavailable
+                            ) {
+                                StreamState::gap(
+                                    coverage,
+                                    reason.unwrap_or_else(|| "privacy".to_string()),
+                                )
+                            } else if match_status != "matched" {
+                                StreamState::gap(
+                                    Coverage::Unknown,
+                                    format!("browser_{match_status}"),
+                                )
+                            } else {
+                                let mut payload: PayloadMap = BTreeMap::new();
+                                payload.insert(
+                                    "browser_app".to_string(),
+                                    serde_json::json!(browser_family),
+                                );
+                                payload.insert(
+                                    "profile_id".to_string(),
+                                    serde_json::json!(profile_id),
+                                );
+                                payload.insert(
+                                    "actor_id".to_string(),
+                                    serde_json::json!(actor.actor_id),
+                                );
+                                payload.insert(
+                                    "window_focused".to_string(),
+                                    serde_json::json!(window_focused),
+                                );
+                                payload.insert(
+                                    "match_status".to_string(),
+                                    serde_json::json!(match_status),
+                                );
+                                if let Some(d) = domain {
+                                    payload.insert("domain".to_string(), serde_json::json!(d));
+                                }
+                                if let Some(rk) = route_key {
+                                    payload.insert("route_key".to_string(), serde_json::json!(rk));
+                                }
+                                payload.insert(
+                                    "rule_version".to_string(),
+                                    serde_json::json!(rule_version),
+                                );
+                                if media_playing {
+                                    payload.insert(
+                                        "media_playing".to_string(),
+                                        serde_json::json!(true),
+                                    );
+                                }
+                                if progress_observed {
+                                    payload.insert(
+                                        "progress_observed".to_string(),
+                                        serde_json::json!(true),
+                                    );
+                                }
+                                if page_visible {
+                                    payload.insert(
+                                        "page_visible".to_string(),
+                                        serde_json::json!(true),
+                                    );
+                                }
+                                StreamState {
+                                    coverage,
+                                    state_key: Some("focused_tab".to_string()),
+                                    subject_key: None,
+                                    payload_version: 2,
+                                    payload,
+                                    reason,
+                                }
+                            };
+                            let eff_mono =
+                                now_mono.saturating_sub(age_ms.clamp(0, BROWSER_FRESHNESS_TTL_MS));
+                            if !br_rec.is_open() {
+                                let _ = br_rec.open_at(&mut storage, eff_mono, now_utc, Some(st));
+                            } else {
+                                br_rec.set_state_at(&mut storage, eff_mono, now_utc, st);
+                                br_rec.touch_observed(now_mono, now_utc);
+                            }
+                            let _ = reply.send(Response::Ack {
+                                ok: true,
+                                message: format!("browser_recorded:{match_status}"),
+                            });
+                        }
+                    }
+                    Request::IngestLecture {
+                        surface_app,
+                        subject_key,
+                        state,
+                        course,
+                        visible,
+                        progress_observed,
+                        position_ms,
+                        length_ms,
+                        timestamp_utc_ms,
+                    } => {
+                        if !session_unlocked || pause_state.paused || suspended {
+                            let _ = reply.send(Response::Ack {
+                                ok: true,
+                                message: "ignored_while_paused_or_locked".to_string(),
+                            });
+                        } else {
+                            let now_utc = clock.now_utc_ms();
+                            let now_mono = clock.mono_ms();
+                            let is_auth_st = matches!(
+                                actor.role,
+                                IpcRole::StudentTrackerWriter | IpcRole::Owner
+                            );
+                            let mut payload: PayloadMap = BTreeMap::new();
+                            payload
+                                .insert("surface_app".to_string(), serde_json::json!(surface_app));
+                            payload
+                                .insert("actor_id".to_string(), serde_json::json!(actor.actor_id));
+                            payload.insert(
+                                "authenticated_integration".to_string(),
+                                serde_json::json!(is_auth_st),
+                            );
+                            if let Some(c) = course {
+                                payload.insert("course".to_string(), serde_json::json!(c));
+                            }
+                            payload.insert("visible".to_string(), serde_json::json!(visible));
+                            payload.insert(
+                                "progress_observed".to_string(),
+                                serde_json::json!(progress_observed),
+                            );
+                            if let Some(pos) = position_ms {
+                                payload.insert("position_ms".to_string(), serde_json::json!(pos));
+                            }
+                            if let Some(len) = length_ms {
+                                payload.insert("length_ms".to_string(), serde_json::json!(len));
+                            }
+                            payload.insert(
+                                "source_timestamp_utc_ms".to_string(),
+                                serde_json::json!(timestamp_utc_ms),
+                            );
+                            let st = StreamState {
+                                coverage: Coverage::Observed,
+                                state_key: Some(state),
+                                subject_key: Some(subject_key),
                                 payload_version: 2,
                                 payload,
-                                reason,
+                                reason: None,
+                            };
+                            let age_ms = now_utc
+                                .saturating_sub(timestamp_utc_ms)
+                                .clamp(0, LECTURE_FRESHNESS_TTL_MS);
+                            let eff_mono = now_mono.saturating_sub(age_ms);
+                            if !lec_rec.is_open() {
+                                let _ = lec_rec.open_at(&mut storage, eff_mono, now_utc, Some(st));
+                            } else {
+                                lec_rec.set_state_at(&mut storage, eff_mono, now_utc, st);
+                                lec_rec.touch_observed(now_mono, now_utc);
                             }
-                        };
-                        if !br_rec.is_open() {
-                            let _ = br_rec.open(&mut storage, &clock, Some(st));
-                        } else {
-                            br_rec.set_state(&mut storage, &clock, st);
+                            let _ = reply.send(Response::Ack {
+                                ok: true,
+                                message: "lecture_recorded".to_string(),
+                            });
                         }
-                        let _ = reply.send(Response::Ack {
-                            ok: true,
-                            message: "browser_recorded".to_string(),
-                        });
                     }
-                }
-                Request::IngestLecture {
-                    surface_app,
-                    subject_key,
-                    state,
-                    course,
-                    visible,
-                    progress_observed,
-                    position_ms: _,
-                    length_ms: _,
-                    timestamp_utc_ms: _,
-                } => {
-                    if !session_unlocked || pause_state.paused || suspended {
-                        let _ = reply.send(Response::Ack {
-                            ok: true,
-                            message: "ignored_while_paused_or_locked".to_string(),
-                        });
-                    } else {
-                        lecture_seen = true;
-                        let mut payload: PayloadMap = BTreeMap::new();
-                        payload.insert("surface_app".to_string(), serde_json::json!(surface_app));
-                        payload.insert(
-                            "authenticated_integration".to_string(),
-                            serde_json::json!(true),
-                        );
-                        if let Some(c) = course {
-                            payload.insert("course".to_string(), serde_json::json!(c));
-                        }
-                        payload.insert("visible".to_string(), serde_json::json!(visible));
-                        payload.insert(
-                            "progress_observed".to_string(),
-                            serde_json::json!(progress_observed),
-                        );
-                        let st = StreamState {
-                            coverage: Coverage::Observed,
-                            state_key: Some(state),
-                            subject_key: Some(subject_key),
-                            payload_version: 1,
-                            payload,
-                            reason: None,
+                    Request::PlanSet {
+                        local_date: _,
+                        expected_revision,
+                        plan,
+                    } => {
+                        let now = clock.now_utc_ms();
+                        let resp = match PlanInput::from_spec(&plan)
+                            .and_then(|pi| analytics::validate_plan(&pi))
+                        {
+                            Err(e) => Response::Error {
+                                code: "INVALID_PLAN".to_string(),
+                                message: e.to_string(),
+                            },
+                            Ok(()) => match storage.upsert_plan(expected_revision, &plan, now) {
+                                Ok(saved) => {
+                                    bus.publish_event(BusEvent::PlanUpdated {
+                                        local_date: saved.local_date.clone(),
+                                        revision: saved.revision,
+                                    });
+                                    wp_force_refresh = true;
+                                    Response::Plan { plan: Some(saved) }
+                                }
+                                Err(e) => Response::Error {
+                                    code: e.code().to_string(),
+                                    message: e.to_string(),
+                                },
+                            },
                         };
-                        if !lec_rec.is_open() {
-                            let _ = lec_rec.open(&mut storage, &clock, Some(st));
-                        } else {
-                            lec_rec.set_state(&mut storage, &clock, st);
-                        }
-                        let _ = reply.send(Response::Ack {
-                            ok: true,
-                            message: "lecture_recorded".to_string(),
-                        });
+                        let _ = reply.send(resp);
                     }
-                }
-                Request::PlanSet {
-                    local_date: _,
-                    expected_revision,
-                    plan,
-                } => {
-                    let now = clock.now_utc_ms();
-                    let resp = match PlanInput::from_spec(&plan)
-                        .and_then(|pi| analytics::validate_plan(&pi))
-                    {
-                        Err(e) => Response::Error {
-                            code: "INVALID_PLAN".to_string(),
-                            message: e.to_string(),
-                        },
-                        Ok(()) => match storage.upsert_plan(expected_revision, &plan, now) {
-                            Ok(saved) => {
+                    Request::PlanGet { local_date } => {
+                        let resp = match storage.get_plan(&local_date) {
+                            Ok(p) => Response::Plan { plan: p },
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::PlanFinalize {
+                        local_date,
+                        expected_revision,
+                    } => {
+                        let now = clock.now_utc_ms();
+                        let resp = match storage.finalize_plan(&local_date, expected_revision, now)
+                        {
+                            Ok(p) => {
                                 bus.publish_event(BusEvent::PlanUpdated {
-                                    local_date: saved.local_date.clone(),
-                                    revision: saved.revision,
+                                    local_date: p.local_date.clone(),
+                                    revision: p.revision,
                                 });
                                 wp_force_refresh = true;
-                                Response::Plan { plan: Some(saved) }
+                                Response::Plan { plan: Some(p) }
                             }
                             Err(e) => Response::Error {
                                 code: e.code().to_string(),
                                 message: e.to_string(),
                             },
-                        },
-                    };
-                    let _ = reply.send(resp);
-                }
-                Request::PlanGet { local_date } => {
-                    let resp = match storage.get_plan(&local_date) {
-                        Ok(p) => Response::Plan { plan: p },
-                        Err(e) => Response::Error {
-                            code: e.code().to_string(),
-                            message: e.to_string(),
-                        },
-                    };
-                    let _ = reply.send(resp);
-                }
-                Request::PlanFinalize {
-                    local_date,
-                    expected_revision,
-                } => {
-                    let now = clock.now_utc_ms();
-                    let resp = match storage.finalize_plan(&local_date, expected_revision, now) {
-                        Ok(p) => {
-                            bus.publish_event(BusEvent::PlanUpdated {
-                                local_date: p.local_date.clone(),
-                                revision: p.revision,
-                            });
-                            wp_force_refresh = true;
-                            Response::Plan { plan: Some(p) }
-                        }
-                        Err(e) => Response::Error {
-                            code: e.code().to_string(),
-                            message: e.to_string(),
-                        },
-                    };
-                    let _ = reply.send(resp);
-                }
-                Request::Snapshot {
-                    local_date,
-                    include_score: _,
-                } => {
-                    let now = clock.now_utc_ms();
-                    let resp = match build_daily_snapshot(
-                        &storage,
-                        &mut bus,
-                        local_date.as_deref(),
-                        now,
-                        SnapshotRuntime {
-                            paused: pause_state.paused,
-                            wallpaper_privacy: wp_cfg.privacy_hidden,
-                            browser_seen,
-                            lecture_seen,
-                        },
-                    ) {
-                        Ok(snap) => Response::Snapshot(snap),
-                        Err(e) => Response::Error {
-                            code: "SNAPSHOT_ERROR".to_string(),
-                            message: e,
-                        },
-                    };
-                    let _ = reply.send(resp);
-                }
-                Request::RulesGet => {
-                    let (rev, cfg) = load_active_rules(&storage);
-                    let json = serde_json::to_string_pretty(&cfg).unwrap_or_default();
-                    let _ = reply.send(Response::Rules {
-                        revision: rev,
-                        rules_json: json,
-                    });
-                }
-                Request::RulesSet {
-                    expected_revision,
-                    rules_json,
-                } => {
-                    let now = clock.now_utc_ms();
-                    let resp = match serde_json::from_str::<RuleConfig>(&rules_json) {
-                        Err(e) => Response::Error {
-                            code: "INVALID_RULES".to_string(),
-                            message: e.to_string(),
-                        },
-                        Ok(_) => match storage.save_rules(expected_revision, &rules_json, now) {
-                            Ok(rev) => {
-                                bus.publish_event(BusEvent::RulesUpdated { revision: rev });
-                                wp_force_refresh = true;
-                                Response::Rules {
-                                    revision: rev,
-                                    rules_json,
-                                }
-                            }
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::Snapshot {
+                        local_date,
+                        include_score: _,
+                    } => {
+                        let now = clock.now_utc_ms();
+                        let now_m = clock.mono_ms();
+                        let resp = match build_daily_snapshot(
+                            &storage,
+                            &mut bus,
+                            local_date.as_deref(),
+                            now,
+                            SnapshotRuntime {
+                                paused: pause_state.paused,
+                                wallpaper_privacy: wp_cfg.privacy_hidden,
+                                browser_health: source_freshness_label(
+                                    &br_rec,
+                                    now_m,
+                                    BROWSER_FRESHNESS_TTL_MS,
+                                ),
+                                lecture_health: source_freshness_label(
+                                    &lec_rec,
+                                    now_m,
+                                    LECTURE_FRESHNESS_TTL_MS,
+                                ),
+                            },
+                        ) {
+                            Ok(snap) => Response::Snapshot(snap),
                             Err(e) => Response::Error {
-                                code: e.code().to_string(),
+                                code: "SNAPSHOT_ERROR".to_string(),
+                                message: e,
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::RulesGet => {
+                        let (rev, cfg) = load_active_rules(&storage);
+                        let json = serde_json::to_string_pretty(&cfg).unwrap_or_default();
+                        let _ = reply.send(Response::Rules {
+                            revision: rev,
+                            rules_json: json,
+                        });
+                    }
+                    Request::RulesSet {
+                        expected_revision,
+                        rules_json,
+                    } => {
+                        let now = clock.now_utc_ms();
+                        let resp = match serde_json::from_str::<RuleConfig>(&rules_json) {
+                            Err(e) => Response::Error {
+                                code: "INVALID_RULES".to_string(),
                                 message: e.to_string(),
                             },
-                        },
-                    };
-                    let _ = reply.send(resp);
-                }
-                Request::OverrideAdd {
-                    start_utc_ms,
-                    end_utc_ms,
-                    device_only,
-                    category,
-                    project,
-                    note,
-                } => {
-                    let rec = OverrideRecord {
-                        override_id: Uuid::new_v4(),
-                        device_id: device_only.then_some(device_id),
-                        start_utc_ms,
-                        end_utc_ms,
-                        category_key: category,
-                        project_key: project,
-                        created_utc_ms: clock.now_utc_ms(),
-                        note,
-                    };
-                    let resp = match storage.add_override(&rec) {
-                        Ok(()) => {
-                            wp_force_refresh = true;
-                            Response::Ack {
-                                ok: true,
-                                message: format!("override {} added", rec.override_id),
-                            }
-                        }
-                        Err(e) => Response::Error {
-                            code: e.code().to_string(),
-                            message: e.to_string(),
-                        },
-                    };
-                    let _ = reply.send(resp);
-                }
-                Request::ManualAdd {
-                    start_utc_ms,
-                    end_utc_ms,
-                    category,
-                    project,
-                    alignment,
-                    confirmed,
-                    note,
-                } => {
-                    let rec = ManualRecord {
-                        record_id: Uuid::new_v4(),
-                        start_utc_ms,
-                        end_utc_ms,
-                        category_key: category,
-                        project_key: project,
-                        alignment,
-                        confirmed,
-                        created_utc_ms: clock.now_utc_ms(),
-                        note,
-                    };
-                    let resp = match storage.add_manual_record(&rec) {
-                        Ok(()) => {
-                            wp_force_refresh = true;
-                            Response::Ack {
-                                ok: true,
-                                message: format!("manual record {} added", rec.record_id),
-                            }
-                        }
-                        Err(e) => Response::Error {
-                            code: e.code().to_string(),
-                            message: e.to_string(),
-                        },
-                    };
-                    let _ = reply.send(resp);
-                }
-                Request::WallpaperStatus => {
-                    let owned_monitors = storage.list_wallpaper_ownership().unwrap_or_default();
-                    let _ = reply.send(Response::WallpaperStatus(WallpaperStatusInfo {
-                        enabled: wp_cfg.enabled,
-                        privacy_hidden: wp_cfg.privacy_hidden,
-                        theme: wp_cfg.theme,
-                        allow_aliases: wp_cfg.allow_aliases,
-                        show_score: wp_cfg.show_score,
-                        owned_monitors,
-                    }));
-                }
-                Request::WallpaperPreview {
-                    path,
-                    theme,
-                    allow_aliases,
-                    show_score,
-                    local_date,
-                } => {
-                    let now = clock.now_utc_ms();
-                    let resp = match build_daily_snapshot(
-                        &storage,
-                        &mut bus,
-                        local_date.as_deref(),
-                        now,
-                        SnapshotRuntime {
-                            paused: pause_state.paused,
-                            wallpaper_privacy: wp_cfg.privacy_hidden,
-                            browser_seen,
-                            lecture_seen,
-                        },
-                    ) {
-                        Err(e) => Response::Error {
-                            code: "SNAPSHOT_ERROR".to_string(),
-                            message: e,
-                        },
-                        Ok(snap) => match project(&snap, allow_aliases, show_score) {
-                            Err(e) => Response::Error {
-                                code: "PROJECTION_REJECTED".to_string(),
-                                message: e.to_string(),
-                            },
-                            Ok(view) => {
-                                let mon = primary_monitor_geometry();
-                                match render(&view, &mon, theme) {
+                            Ok(parsed_cfg) => {
+                                match storage.save_rules(expected_revision, &rules_json, now) {
+                                    Ok(rev) => {
+                                        active_rules = parsed_cfg;
+                                        active_rules.version = rev;
+                                        bus.publish_event(BusEvent::RulesUpdated { revision: rev });
+                                        wp_force_refresh = true;
+                                        Response::Rules {
+                                            revision: rev,
+                                            rules_json,
+                                        }
+                                    }
                                     Err(e) => Response::Error {
-                                        code: "RENDER_ERROR".to_string(),
+                                        code: e.code().to_string(),
                                         message: e.to_string(),
                                     },
-                                    Ok(img) => match atomic_png(&img, Path::new(&path)) {
-                                        Err(e) => Response::Error {
-                                            code: "IO_ERROR".to_string(),
-                                            message: e.to_string(),
-                                        },
-                                        Ok(()) => Response::WallpaperPreviewResult {
-                                            path,
-                                            width: img.width,
-                                            height: img.height,
-                                        },
-                                    },
                                 }
                             }
-                        },
-                    };
-                    let _ = reply.send(resp);
-                }
-                Request::WallpaperEnable {
-                    theme,
-                    allow_aliases,
-                    show_score,
-                } => {
-                    let now = clock.now_utc_ms();
-                    let prev_cfg = wp_cfg.clone();
-                    wp_cfg.enabled = true;
-                    wp_cfg.theme = theme;
-                    wp_cfg.allow_aliases = allow_aliases;
-                    wp_cfg.show_score = show_score;
-                    let resp = match build_daily_snapshot(
-                        &storage,
-                        &mut bus,
-                        None,
-                        now,
-                        SnapshotRuntime {
-                            paused: pause_state.paused,
-                            wallpaper_privacy: wp_cfg.privacy_hidden,
-                            browser_seen,
-                            lecture_seen,
-                        },
-                    ) {
-                        Err(e) => {
-                            wp_cfg = prev_cfg;
-                            logger.log(now, &format!("wallpaper enable snapshot error: {e}"));
-                            Response::Error {
-                                code: "WALLPAPER_APPLY_ERROR".to_string(),
-                                message: e,
-                            }
-                        }
-                        Ok(snap) => {
-                            #[cfg(windows)]
-                            {
-                                if !prev_cfg.enabled {
-                                    wp_gate = RefreshGate::new(MIN_REFRESH_MS);
-                                    let _ = storage.clear_wallpaper_ownership();
-                                }
-                                match refresh_native_wallpapers(
-                                    &mut storage,
-                                    &wp_cfg,
-                                    &snap,
-                                    &mut wp_gate,
-                                    clock.mono_ms(),
-                                    &dir,
-                                    true,
-                                ) {
-                                    Ok(msg) => {
-                                        save_wallpaper_config(&mut storage, &wp_cfg, now);
-                                        Response::Ack {
-                                            ok: true,
-                                            message: format!("wallpaper enabled ({msg})"),
-                                        }
-                                    }
-                                    Err(e) => {
-                                        wp_cfg = prev_cfg;
-                                        if !wp_cfg.enabled {
-                                            let _ = storage.clear_wallpaper_ownership();
-                                        }
-                                        save_wallpaper_config(&mut storage, &wp_cfg, now);
-                                        logger.log(now, &format!("wallpaper enable error: {e}"));
-                                        Response::Error {
-                                            code: "WALLPAPER_APPLY_ERROR".to_string(),
-                                            message: e,
-                                        }
-                                    }
-                                }
-                            }
-                            #[cfg(not(windows))]
-                            {
-                                let _ = snap;
-                                save_wallpaper_config(&mut storage, &wp_cfg, now);
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::OverrideAdd {
+                        start_utc_ms,
+                        end_utc_ms,
+                        device_only,
+                        category,
+                        project,
+                        note,
+                    } => {
+                        let rec = OverrideRecord {
+                            override_id: Uuid::new_v4(),
+                            device_id: device_only.then_some(device_id),
+                            start_utc_ms,
+                            end_utc_ms,
+                            category_key: category,
+                            project_key: project,
+                            created_utc_ms: clock.now_utc_ms(),
+                            note,
+                        };
+                        let resp = match storage.add_override(&rec) {
+                            Ok(()) => {
+                                wp_force_refresh = true;
                                 Response::Ack {
                                     ok: true,
-                                    message: "wallpaper enabled".to_string(),
+                                    message: format!("override {} added", rec.override_id),
                                 }
                             }
-                        }
-                    };
-                    let _ = reply.send(resp);
-                }
-                Request::WallpaperDisable => {
-                    let now = clock.now_utc_ms();
-                    wp_cfg.enabled = false;
-                    wp_gate = RefreshGate::new(MIN_REFRESH_MS);
-                    save_wallpaper_config(&mut storage, &wp_cfg, now);
-                    disable_native_wallpapers(&mut storage);
-                    let _ = reply.send(Response::Ack {
-                        ok: true,
-                        message: "wallpaper disabled and owned monitors restored".to_string(),
-                    });
-                }
-                Request::WallpaperPrivacy { hidden } => {
-                    let now = clock.now_utc_ms();
-                    wp_cfg.privacy_hidden = hidden;
-                    save_wallpaper_config(&mut storage, &wp_cfg, now);
-                    if wp_cfg.enabled
-                        && let Ok(snap) = build_daily_snapshot(
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::ManualAdd {
+                        start_utc_ms,
+                        end_utc_ms,
+                        category,
+                        project,
+                        alignment,
+                        confirmed,
+                        note,
+                    } => {
+                        let rec = ManualRecord {
+                            record_id: Uuid::new_v4(),
+                            start_utc_ms,
+                            end_utc_ms,
+                            category_key: category,
+                            project_key: project,
+                            alignment,
+                            confirmed,
+                            created_utc_ms: clock.now_utc_ms(),
+                            note,
+                        };
+                        let resp = match storage.add_manual_record(&rec) {
+                            Ok(()) => {
+                                wp_force_refresh = true;
+                                Response::Ack {
+                                    ok: true,
+                                    message: format!("manual record {} added", rec.record_id),
+                                }
+                            }
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::WallpaperStatus => {
+                        let owned_monitors = storage.list_wallpaper_ownership().unwrap_or_default();
+                        let _ = reply.send(Response::WallpaperStatus(WallpaperStatusInfo {
+                            enabled: wp_cfg.enabled,
+                            privacy_hidden: wp_cfg.privacy_hidden,
+                            theme: wp_cfg.theme,
+                            allow_aliases: wp_cfg.allow_aliases,
+                            show_score: wp_cfg.show_score,
+                            owned_monitors,
+                        }));
+                    }
+                    Request::WallpaperPreview {
+                        path,
+                        theme,
+                        allow_aliases,
+                        show_score,
+                        local_date,
+                    } => {
+                        let now = clock.now_utc_ms();
+                        let now_m = clock.mono_ms();
+                        let resp = match build_daily_snapshot(
+                            &storage,
+                            &mut bus,
+                            local_date.as_deref(),
+                            now,
+                            SnapshotRuntime {
+                                paused: pause_state.paused,
+                                wallpaper_privacy: wp_cfg.privacy_hidden,
+                                browser_health: source_freshness_label(
+                                    &br_rec,
+                                    now_m,
+                                    BROWSER_FRESHNESS_TTL_MS,
+                                ),
+                                lecture_health: source_freshness_label(
+                                    &lec_rec,
+                                    now_m,
+                                    LECTURE_FRESHNESS_TTL_MS,
+                                ),
+                            },
+                        ) {
+                            Err(e) => Response::Error {
+                                code: "SNAPSHOT_ERROR".to_string(),
+                                message: e,
+                            },
+                            Ok(snap) => match project(&snap, allow_aliases, show_score) {
+                                Err(e) => Response::Error {
+                                    code: "PROJECTION_REJECTED".to_string(),
+                                    message: e.to_string(),
+                                },
+                                Ok(view) => {
+                                    let mon = primary_monitor_geometry();
+                                    match render(&view, &mon, theme) {
+                                        Err(e) => Response::Error {
+                                            code: "RENDER_ERROR".to_string(),
+                                            message: e.to_string(),
+                                        },
+                                        Ok(img) => match atomic_png(&img, Path::new(&path)) {
+                                            Err(e) => Response::Error {
+                                                code: "IO_ERROR".to_string(),
+                                                message: e.to_string(),
+                                            },
+                                            Ok(()) => Response::WallpaperPreviewResult {
+                                                path,
+                                                width: img.width,
+                                                height: img.height,
+                                            },
+                                        },
+                                    }
+                                }
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::WallpaperEnable {
+                        theme,
+                        allow_aliases,
+                        show_score,
+                        monitor_id: _,
+                    } => {
+                        let now = clock.now_utc_ms();
+                        let now_m = clock.mono_ms();
+                        let prev_cfg = wp_cfg.clone();
+                        wp_cfg.enabled = true;
+                        wp_cfg.theme = theme;
+                        wp_cfg.allow_aliases = allow_aliases;
+                        wp_cfg.show_score = show_score;
+                        let resp = match build_daily_snapshot(
                             &storage,
                             &mut bus,
                             None,
@@ -2275,66 +2441,523 @@ fn main() {
                             SnapshotRuntime {
                                 paused: pause_state.paused,
                                 wallpaper_privacy: wp_cfg.privacy_hidden,
-                                browser_seen,
-                                lecture_seen,
+                                browser_health: source_freshness_label(
+                                    &br_rec,
+                                    now_m,
+                                    BROWSER_FRESHNESS_TTL_MS,
+                                ),
+                                lecture_health: source_freshness_label(
+                                    &lec_rec,
+                                    now_m,
+                                    LECTURE_FRESHNESS_TTL_MS,
+                                ),
                             },
-                        )
-                    {
-                        #[cfg(windows)]
-                        if let Err(e) = refresh_native_wallpapers(
-                            &mut storage,
-                            &wp_cfg,
-                            &snap,
-                            &mut wp_gate,
-                            clock.mono_ms(),
-                            &dir,
-                            true,
                         ) {
-                            logger.log(now, &format!("wallpaper privacy refresh error: {e}"));
+                            Err(e) => {
+                                wp_cfg = prev_cfg;
+                                logger.log(now, &format!("wallpaper enable snapshot error: {e}"));
+                                Response::Error {
+                                    code: "WALLPAPER_APPLY_ERROR".to_string(),
+                                    message: e,
+                                }
+                            }
+                            Ok(snap) => {
+                                #[cfg(windows)]
+                                {
+                                    if !prev_cfg.enabled {
+                                        wp_gate = RefreshGate::new(MIN_REFRESH_MS);
+                                        let _ = storage.clear_wallpaper_ownership();
+                                    }
+                                    match refresh_native_wallpapers(
+                                        &mut storage,
+                                        &wp_cfg,
+                                        &snap,
+                                        &mut wp_gate,
+                                        clock.mono_ms(),
+                                        &dir,
+                                        true,
+                                    ) {
+                                        Ok(msg) => {
+                                            save_wallpaper_config(&mut storage, &wp_cfg, now);
+                                            Response::Ack {
+                                                ok: true,
+                                                message: format!("wallpaper enabled ({msg})"),
+                                            }
+                                        }
+                                        Err(e) => {
+                                            wp_cfg = prev_cfg;
+                                            if !wp_cfg.enabled {
+                                                let _ = storage.clear_wallpaper_ownership();
+                                            }
+                                            save_wallpaper_config(&mut storage, &wp_cfg, now);
+                                            logger
+                                                .log(now, &format!("wallpaper enable error: {e}"));
+                                            Response::Error {
+                                                code: "WALLPAPER_APPLY_ERROR".to_string(),
+                                                message: e,
+                                            }
+                                        }
+                                    }
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    let _ = snap;
+                                    save_wallpaper_config(&mut storage, &wp_cfg, now);
+                                    Response::Ack {
+                                        ok: true,
+                                        message: "wallpaper enabled".to_string(),
+                                    }
+                                }
+                            }
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::WallpaperDisable => {
+                        let now = clock.now_utc_ms();
+                        wp_cfg.enabled = false;
+                        wp_gate = RefreshGate::new(MIN_REFRESH_MS);
+                        save_wallpaper_config(&mut storage, &wp_cfg, now);
+                        disable_native_wallpapers(&mut storage);
+                        let _ = reply.send(Response::Ack {
+                            ok: true,
+                            message: "wallpaper disabled and owned monitors restored".to_string(),
+                        });
+                    }
+                    Request::WallpaperPrivacy { hidden } => {
+                        let now = clock.now_utc_ms();
+                        let now_m = clock.mono_ms();
+                        wp_cfg.privacy_hidden = hidden;
+                        save_wallpaper_config(&mut storage, &wp_cfg, now);
+                        if wp_cfg.enabled
+                            && let Ok(snap) = build_daily_snapshot(
+                                &storage,
+                                &mut bus,
+                                None,
+                                now,
+                                SnapshotRuntime {
+                                    paused: pause_state.paused,
+                                    wallpaper_privacy: wp_cfg.privacy_hidden,
+                                    browser_health: source_freshness_label(
+                                        &br_rec,
+                                        now_m,
+                                        BROWSER_FRESHNESS_TTL_MS,
+                                    ),
+                                    lecture_health: source_freshness_label(
+                                        &lec_rec,
+                                        now_m,
+                                        LECTURE_FRESHNESS_TTL_MS,
+                                    ),
+                                },
+                            )
+                        {
+                            #[cfg(windows)]
+                            if let Err(e) = refresh_native_wallpapers(
+                                &mut storage,
+                                &wp_cfg,
+                                &snap,
+                                &mut wp_gate,
+                                clock.mono_ms(),
+                                &dir,
+                                true,
+                            ) {
+                                logger.log(now, &format!("wallpaper privacy refresh error: {e}"));
+                            }
+                            #[cfg(not(windows))]
+                            let _ = snap;
                         }
+                        let _ = reply.send(Response::Ack {
+                            ok: true,
+                            message: format!("wallpaper privacy={hidden}"),
+                        });
+                    }
+                    Request::IpcActorEnroll { role, label } => {
+                        let now = clock.now_utc_ms();
+                        let resp = match storage.enroll_ipc_actor(role, &label, now) {
+                            Ok((actor_info, token)) => Response::IpcActorEnrolled {
+                                actor: actor_info,
+                                token,
+                            },
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::IpcActorList => {
+                        let resp = match storage.list_ipc_actors() {
+                            Ok(actors) => Response::IpcActors { actors },
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::IpcActorRevoke { actor_id } => {
+                        let now = clock.now_utc_ms();
+                        let resp = match storage.revoke_ipc_actor(&actor_id, now) {
+                            Ok(revoked) => Response::Ack {
+                                ok: revoked,
+                                message: if revoked {
+                                    format!("revoked actor {actor_id}")
+                                } else {
+                                    format!("actor {actor_id} not active")
+                                },
+                            },
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::IngestExternalOp(op) => {
+                        let now_u = clock.now_utc_ms();
+                        let now_m = clock.mono_ms();
+                        let resp = match storage.record_external_op(&actor.actor_id, &op, now_u) {
+                            Ok(ack) => {
+                                if !ack.duplicate
+                                    && ack.origin == "live"
+                                    && session_unlocked
+                                    && !pause_state.paused
+                                    && !suspended
+                                {
+                                    apply_live_external_op(
+                                        &mut storage,
+                                        &clock,
+                                        &actor,
+                                        &op,
+                                        &mut br_rec,
+                                        &mut lec_rec,
+                                        &fg_rec,
+                                        now_m,
+                                        now_u,
+                                    );
+                                }
+                                Response::ExternalIngestAck(ack)
+                            }
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::ExternalSourcesList => {
+                        let now_u = clock.now_utc_ms();
+                        let resp =
+                            match storage.list_external_sources(now_u, BROWSER_FRESHNESS_TTL_MS) {
+                                Ok(sources) => Response::ExternalSources { sources },
+                                Err(e) => Response::Error {
+                                    code: e.code().to_string(),
+                                    message: e.to_string(),
+                                },
+                            };
+                        let _ = reply.send(resp);
+                    }
+                    Request::DeleteRange {
+                        from_utc_ms,
+                        to_utc_ms,
+                        kind,
+                        reason,
+                    } => {
+                        let now_u = clock.now_utc_ms();
+                        let resp = match storage.delete_range(
+                            from_utc_ms,
+                            to_utc_ms,
+                            kind,
+                            &reason,
+                            now_u,
+                        ) {
+                            Ok(res) => {
+                                wp_force_refresh = true;
+                                Response::DeleteRange(res)
+                            }
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::RetentionGet => {
+                        let resp = match storage.get_retention_days() {
+                            Ok(detail_days) => Response::Retention(RetentionPolicy { detail_days }),
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::RetentionSet { detail_days } => {
+                        let now_u = clock.now_utc_ms();
+                        let resp = match storage.set_retention_days(detail_days, now_u) {
+                            Ok(_) => Response::Retention(RetentionPolicy { detail_days }),
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::TaskCreate {
+                        title,
+                        public_alias,
+                        alias_approved,
+                        planned_date,
+                        due_utc_ms,
+                        subject_key,
+                        project_key,
+                        lecture_ref,
+                        media_ref,
+                        auto_complete_policy,
+                    } => {
+                        let now_u = clock.now_utc_ms();
+                        let resp = match storage.create_task(
+                            &title,
+                            public_alias.as_deref(),
+                            alias_approved,
+                            planned_date.as_deref(),
+                            due_utc_ms,
+                            subject_key.as_deref(),
+                            project_key.as_deref(),
+                            lecture_ref.as_deref(),
+                            media_ref.as_deref(),
+                            auto_complete_policy.as_deref(),
+                            now_u,
+                        ) {
+                            Ok(task) => {
+                                wp_force_refresh = true;
+                                Response::Task(task)
+                            }
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::TaskUpdate {
+                        task_id,
+                        expected_revision,
+                        title,
+                        public_alias,
+                        alias_approved,
+                        status,
+                        planned_date,
+                        due_utc_ms,
+                        subject_key,
+                        project_key,
+                        lecture_ref,
+                        media_ref,
+                        auto_complete_policy,
+                        provenance,
+                        note,
+                    } => {
+                        let now_u = clock.now_utc_ms();
+                        let prov = provenance.as_deref().unwrap_or("owner_edit");
+                        let resp = match storage.update_task(
+                            &task_id,
+                            expected_revision,
+                            title.as_deref(),
+                            public_alias.as_ref().map(|o| o.as_deref()),
+                            alias_approved,
+                            status,
+                            planned_date.as_ref().map(|o| o.as_deref()),
+                            due_utc_ms,
+                            subject_key.as_ref().map(|o| o.as_deref()),
+                            project_key.as_ref().map(|o| o.as_deref()),
+                            lecture_ref.as_ref().map(|o| o.as_deref()),
+                            media_ref.as_ref().map(|o| o.as_deref()),
+                            auto_complete_policy.as_ref().map(|o| o.as_deref()),
+                            prov,
+                            note.as_deref(),
+                            now_u,
+                        ) {
+                            Ok(task) => {
+                                wp_force_refresh = true;
+                                Response::Task(task)
+                            }
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::TaskList {
+                        planned_date,
+                        status,
+                        lecture_ref,
+                    } => {
+                        let resp = match storage.list_tasks(
+                            planned_date.as_deref(),
+                            status,
+                            lecture_ref.as_deref(),
+                        ) {
+                            Ok(tasks) => Response::Tasks { tasks },
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::TaskJournal { task_id } => {
+                        let resp = match storage.list_task_journal(&task_id) {
+                            Ok(entries) => Response::TaskJournal { entries },
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::PlanRevisions { local_date } => {
+                        let resp = match storage.list_plan_revisions(&local_date) {
+                            Ok(revisions) => Response::PlanRevisions { revisions },
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::LectureProgressList { lecture_id } => {
+                        let resp = match storage.list_lecture_progress(lecture_id.as_deref()) {
+                            Ok(items) => Response::LectureProgress { items },
+                            Err(e) => Response::Error {
+                                code: e.code().to_string(),
+                                message: e.to_string(),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::BusSubscribe => {
+                        let subscriber_id = bus.subscribe();
+                        let _ = reply.send(Response::BusSubscribed {
+                            subscriber_id,
+                            engine_epoch: bus.engine_epoch(),
+                        });
+                    }
+                    Request::BusUnsubscribe { subscriber_id } => {
+                        bus.unsubscribe(subscriber_id);
+                        let _ = reply.send(Response::Ack {
+                            ok: true,
+                            message: format!("unsubscribed {subscriber_id}"),
+                        });
+                    }
+                    Request::BusPoll { subscriber_id } => {
+                        let resp = match bus.poll_subscriber(subscriber_id) {
+                            Some(poll) => Response::BusPoll(lifeos_contracts::BusPollResult {
+                                engine_epoch: poll.engine_epoch,
+                                events: poll
+                                    .events
+                                    .into_iter()
+                                    .map(|ev| match ev {
+                                        BusEvent::SnapshotPublished { seq, as_of_ms } => {
+                                            lifeos_contracts::BusEventDto::SnapshotPublished {
+                                                seq,
+                                                as_of_ms,
+                                            }
+                                        }
+                                        BusEvent::PlanUpdated {
+                                            local_date,
+                                            revision,
+                                        } => lifeos_contracts::BusEventDto::PlanUpdated {
+                                            local_date,
+                                            revision,
+                                        },
+                                        BusEvent::RulesUpdated { revision } => {
+                                            lifeos_contracts::BusEventDto::RulesUpdated { revision }
+                                        }
+                                        BusEvent::CapturePaused { paused } => {
+                                            lifeos_contracts::BusEventDto::CapturePaused { paused }
+                                        }
+                                    })
+                                    .collect(),
+                                resync_required: poll.resync_required,
+                                latest_snapshot: poll.latest_snapshot,
+                            }),
+                            None => Response::Error {
+                                code: "UNKNOWN_SUBSCRIBER".to_string(),
+                                message: format!("unknown subscriber_id {subscriber_id}"),
+                            },
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    Request::WallpaperMonitors => {
+                        #[cfg(windows)]
+                        let resp = match ComDesktopWallpaper::open()
+                            .and_then(|c| c.enumerate_monitors())
+                        {
+                            Ok(list) => Response::WallpaperMonitors {
+                                monitors: list
+                                    .into_iter()
+                                    .map(|(id, m)| lifeos_contracts::MonitorInfo {
+                                        monitor_id: id,
+                                        width: m.width,
+                                        height: m.height,
+                                        work: m.work,
+                                        compatible: true,
+                                        compatibility_note: None,
+                                    })
+                                    .collect(),
+                            },
+                            Err(e) => Response::Error {
+                                code: "WALLPAPER_ERROR".to_string(),
+                                message: e,
+                            },
+                        };
                         #[cfg(not(windows))]
-                        let _ = snap;
+                        let resp = Response::WallpaperMonitors { monitors: vec![] };
+                        let _ = reply.send(resp);
                     }
-                    let _ = reply.send(Response::Ack {
-                        ok: true,
-                        message: format!("wallpaper privacy={hidden}"),
-                    });
-                }
-                v2_req => {
-                    let is_focus_change = matches!(
-                        v2_req,
-                        Request::FocusStart { .. } | Request::FocusStop { .. }
-                    );
-                    let resp = handle_v2_ipc_request(
-                        v2_req,
-                        V2Runtime {
-                            storage: &mut storage,
-                            bus: &mut bus,
-                            clock: &clock,
-                            pki_dir: &pki_dir,
-                            sync_cfg: &mut sync_cfg,
-                            mtls_srv: &mut mtls_srv,
-                            srv_fp: &mut srv_fp,
-                            tx_core: &tx_core,
-                            pause_state: &pause_state,
-                            wallpaper_privacy: wp_cfg.privacy_hidden,
-                            browser_seen,
-                            lecture_seen,
-                        },
-                    );
-                    if is_focus_change && matches!(resp, Response::AutomationStatus(_)) {
-                        wp_force_refresh = true;
+                    v2_req => {
+                        let is_focus_change = matches!(
+                            v2_req,
+                            Request::FocusStart { .. } | Request::FocusStop { .. }
+                        );
+                        let now_m = clock.mono_ms();
+                        let br_h = source_freshness_label(&br_rec, now_m, BROWSER_FRESHNESS_TTL_MS);
+                        let lec_h =
+                            source_freshness_label(&lec_rec, now_m, LECTURE_FRESHNESS_TTL_MS);
+                        let resp = handle_v2_ipc_request(
+                            v2_req,
+                            V2Runtime {
+                                storage: &mut storage,
+                                bus: &mut bus,
+                                clock: &clock,
+                                pki_dir: &pki_dir,
+                                sync_cfg: &mut sync_cfg,
+                                mtls_srv: &mut mtls_srv,
+                                srv_fp: &mut srv_fp,
+                                inbox: &inbox,
+                                pause_state: &pause_state,
+                                wallpaper_privacy: wp_cfg.privacy_hidden,
+                                browser_health: &br_h,
+                                lecture_health: &lec_h,
+                            },
+                        );
+                        if is_focus_change && matches!(resp, Response::AutomationStatus(_)) {
+                            wp_force_refresh = true;
+                        }
+                        let _ = reply.send(resp);
                     }
-                    let _ = reply.send(resp);
                 }
-            },
-            Ok(AgentMsg::SyncHttp {
+            }
+            RecvOutcome::Msg(AgentMsg::SyncHttp {
                 method,
                 path,
                 peer,
                 body,
                 reply,
             }) => {
+                let now_m = clock.mono_ms();
+                let br_h = source_freshness_label(&br_rec, now_m, BROWSER_FRESHNESS_TTL_MS);
+                let lec_h = source_freshness_label(&lec_rec, now_m, LECTURE_FRESHNESS_TTL_MS);
                 let mut v2 = V2Runtime {
                     storage: &mut storage,
                     bus: &mut bus,
@@ -2343,17 +2966,17 @@ fn main() {
                     sync_cfg: &mut sync_cfg,
                     mtls_srv: &mut mtls_srv,
                     srv_fp: &mut srv_fp,
-                    tx_core: &tx_core,
+                    inbox: &inbox,
                     pause_state: &pause_state,
                     wallpaper_privacy: wp_cfg.privacy_hidden,
-                    browser_seen,
-                    lecture_seen,
+                    browser_health: &br_h,
+                    lecture_health: &lec_h,
                 };
                 let resp = handle_sync_http(&method, &path, peer.as_ref(), &body, &mut v2);
                 let _ = reply.send(resp);
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            RecvOutcome::Timeout => {}
+            RecvOutcome::Closed => break,
         }
 
         let now_utc = clock.now_utc_ms();
@@ -2412,8 +3035,10 @@ fn main() {
             pause_state = PausedSetting::default();
             save_paused_setting(&mut storage, &pause_state, now_utc);
             if session_unlocked && !suspended {
-                let fg_init =
-                    foreground_state_from_app(resolver.resolve_hwnd(current_foreground_hwnd()));
+                let fg_init = foreground_state_from_app(
+                    resolver.resolve_hwnd(current_foreground_hwnd()),
+                    &active_rules,
+                );
                 let _ = fg_rec.open(&mut storage, &clock, Some(fg_init));
                 let _ = pr_rec.open(
                     &mut storage,
@@ -2427,12 +3052,40 @@ fn main() {
         }
 
         if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
+            let now_m = clock.mono_ms();
             fg_rec.checkpoint(&mut storage, &clock);
             pr_rec.checkpoint(&mut storage, &clock);
             sess_rec.checkpoint(&mut storage, &clock);
             pwr_rec.checkpoint(&mut storage, &clock);
-            br_rec.checkpoint(&mut storage, &clock);
-            lec_rec.checkpoint(&mut storage, &clock);
+            // Enforce source freshness TTL: never checkpoint a disconnected browser/lecture stream forever.
+            if br_rec.is_open() {
+                if let Some(last_m) = br_rec.last_observed_mono_ms
+                    && now_m.saturating_sub(last_m) > BROWSER_FRESHNESS_TTL_MS
+                {
+                    let (occ_m, occ_u) = boundary_times(last_m, &clock);
+                    br_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Gap);
+                    logger.log(
+                        now_utc,
+                        "browser source freshness expired; closed at last confirmed time",
+                    );
+                } else {
+                    br_rec.checkpoint(&mut storage, &clock);
+                }
+            }
+            if lec_rec.is_open() {
+                if let Some(last_m) = lec_rec.last_observed_mono_ms
+                    && now_m.saturating_sub(last_m) > LECTURE_FRESHNESS_TTL_MS
+                {
+                    let (occ_m, occ_u) = boundary_times(last_m, &clock);
+                    lec_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Gap);
+                    logger.log(
+                        now_utc,
+                        "lecture source freshness expired; closed at last confirmed time",
+                    );
+                } else {
+                    lec_rec.checkpoint(&mut storage, &clock);
+                }
+            }
             last_checkpoint = Instant::now();
         }
 
@@ -2441,6 +3094,7 @@ fn main() {
         {
             let forced = wp_force_refresh;
             wp_force_refresh = false;
+            let now_m = clock.mono_ms();
             if let Ok(snap) = build_daily_snapshot(
                 &storage,
                 &mut bus,
@@ -2449,8 +3103,16 @@ fn main() {
                 SnapshotRuntime {
                     paused: pause_state.paused,
                     wallpaper_privacy: wp_cfg.privacy_hidden,
-                    browser_seen,
-                    lecture_seen,
+                    browser_health: source_freshness_label(
+                        &br_rec,
+                        now_m,
+                        BROWSER_FRESHNESS_TTL_MS,
+                    ),
+                    lecture_health: source_freshness_label(
+                        &lec_rec,
+                        now_m,
+                        LECTURE_FRESHNESS_TTL_MS,
+                    ),
                 },
             ) {
                 #[cfg(windows)]
@@ -2496,7 +3158,200 @@ fn main() {
     logger.log(clock.now_utc_ms(), "stopped cleanly");
 }
 
-fn build_status(pause: &PausedSetting, recorders: &[&StreamRecorder]) -> AgentStatus {
+#[allow(clippy::too_many_arguments)]
+fn apply_live_external_op(
+    storage: &mut Storage,
+    _clock: &dyn Clock,
+    actor: &IpcActorInfo,
+    op: &ExternalIngestOp,
+    br_rec: &mut StreamRecorder,
+    lec_rec: &mut StreamRecorder,
+    fg_rec: &StreamRecorder,
+    now_mono_ms: i64,
+    now_utc_ms: i64,
+) {
+    match op.stream_kind {
+        StreamKind::Browser => {
+            let os_fg = fg_rec
+                .current_state()
+                .and_then(|s| s.subject_key.as_deref())
+                .map(|s| context::normalize_app_subject(s).into_owned());
+            let browser_family = op
+                .payload
+                .get("browser_app")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("app:unknown_browser");
+            let window_focused = op
+                .payload
+                .get("window_focused")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let match_status = if !window_focused {
+                "unfocused"
+            } else if os_fg.as_deref() == Some(browser_family) {
+                "matched"
+            } else {
+                "unmatched"
+            };
+            let st = if matches!(
+                op.coverage,
+                Coverage::Unknown | Coverage::Redacted | Coverage::Unavailable
+            ) {
+                StreamState::gap(
+                    op.coverage,
+                    op.reason.clone().unwrap_or_else(|| "privacy".to_string()),
+                )
+            } else if match_status != "matched" {
+                StreamState::gap(Coverage::Unknown, format!("browser_{match_status}"))
+            } else {
+                let mut payload = op.payload.clone();
+                payload.insert("actor_id".to_string(), serde_json::json!(actor.actor_id));
+                payload.insert("source_id".to_string(), serde_json::json!(op.source_id));
+                payload.insert("match_status".to_string(), serde_json::json!(match_status));
+                StreamState {
+                    coverage: op.coverage,
+                    state_key: op.state_key.clone(),
+                    subject_key: op.subject_key.clone(),
+                    payload_version: op.payload_version.max(2),
+                    payload,
+                    reason: op.reason.clone(),
+                }
+            };
+            let age_ms = now_utc_ms
+                .saturating_sub(op.source_timestamp_utc_ms)
+                .clamp(0, BROWSER_FRESHNESS_TTL_MS);
+            let eff_mono = now_mono_ms.saturating_sub(age_ms);
+            if !br_rec.is_open() {
+                let _ = br_rec.open_at(storage, eff_mono, now_utc_ms, Some(st));
+            } else {
+                br_rec.set_state_at(storage, eff_mono, now_utc_ms, st);
+                br_rec.touch_observed(now_mono_ms, now_utc_ms);
+            }
+        }
+        StreamKind::LecturePlayback => {
+            let is_auth = matches!(actor.role, IpcRole::StudentTrackerWriter | IpcRole::Owner);
+            let mut payload = op.payload.clone();
+            payload.insert("actor_id".to_string(), serde_json::json!(actor.actor_id));
+            payload.insert("source_id".to_string(), serde_json::json!(op.source_id));
+            payload.insert(
+                "authenticated_integration".to_string(),
+                serde_json::json!(is_auth),
+            );
+            let st = if matches!(
+                op.coverage,
+                Coverage::Unknown | Coverage::Redacted | Coverage::Unavailable
+            ) {
+                StreamState::gap(
+                    op.coverage,
+                    op.reason
+                        .clone()
+                        .unwrap_or_else(|| "unavailable".to_string()),
+                )
+            } else {
+                StreamState {
+                    coverage: op.coverage,
+                    state_key: op.state_key.clone(),
+                    subject_key: op.subject_key.clone(),
+                    payload_version: op.payload_version.max(2),
+                    payload: payload.clone(),
+                    reason: op.reason.clone(),
+                }
+            };
+            let age_ms = now_utc_ms
+                .saturating_sub(op.source_timestamp_utc_ms)
+                .clamp(0, LECTURE_FRESHNESS_TTL_MS);
+            let eff_mono = now_mono_ms.saturating_sub(age_ms);
+            if !lec_rec.is_open() {
+                let _ = lec_rec.open_at(storage, eff_mono, now_utc_ms, Some(st));
+            } else {
+                lec_rec.set_state_at(storage, eff_mono, now_utc_ms, st);
+                lec_rec.touch_observed(now_mono_ms, now_utc_ms);
+            }
+
+            // Update verified lecture progress catalog when media_id/lecture_id are present
+            if let (Some(media_id), Some(lecture_id)) = (
+                op.payload
+                    .get("media_id")
+                    .and_then(serde_json::Value::as_str),
+                op.payload
+                    .get("lecture_id")
+                    .and_then(serde_json::Value::as_str),
+            ) {
+                let course_key = op.payload.get("course").and_then(serde_json::Value::as_str);
+                let media_mode = op
+                    .payload
+                    .get("media_mode")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("video");
+                let duration_ms = op
+                    .payload
+                    .get("duration_ms")
+                    .and_then(serde_json::Value::as_i64);
+                let resume_pos = op
+                    .payload
+                    .get("resume_position_ms")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                let wall_delta = op
+                    .payload
+                    .get("verified_wall_delta_ms")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                let intervals: Vec<(i64, i64)> = op
+                    .payload
+                    .get("coverage_intervals")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let pair = item.as_array()?;
+                                Some((pair.first()?.as_i64()?, pair.get(1)?.as_i64()?))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let completion_status = op
+                    .payload
+                    .get("completion_status")
+                    .and_then(serde_json::Value::as_str);
+                let completion_prov = op
+                    .payload
+                    .get("completion_provenance")
+                    .and_then(serde_json::Value::as_str);
+                let source_rev = op
+                    .payload
+                    .get("source_revision")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let _ = storage.merge_lecture_progress(
+                    media_id,
+                    lecture_id,
+                    &op.source_id,
+                    course_key,
+                    media_mode,
+                    duration_ms,
+                    resume_pos,
+                    wall_delta,
+                    &intervals,
+                    completion_status,
+                    completion_prov,
+                    source_rev,
+                    now_utc_ms,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_status(
+    pause: &PausedSetting,
+    recorders: &[&StreamRecorder],
+    now_mono_ms: i64,
+    inbox_drops: u64,
+    gap_recoveries: u64,
+    external_sources: Vec<lifeos_contracts::ExternalSourceStatus>,
+) -> AgentStatus {
     let mut streams = Vec::with_capacity(recorders.len());
     let mut ingest_failures = 0u64;
     let mut last_commit_utc_ms: Option<i64> = None;
@@ -2507,6 +3362,19 @@ fn build_status(pause: &PausedSetting, recorders: &[&StreamRecorder]) -> AgentSt
             last_commit_utc_ms = Some(last_commit_utc_ms.map_or(t, |prev| prev.max(t)));
         }
         let state = rec.current_state();
+        let freshness = match rec.kind {
+            StreamKind::Browser => Some(source_freshness_label(
+                rec,
+                now_mono_ms,
+                BROWSER_FRESHNESS_TTL_MS,
+            )),
+            StreamKind::LecturePlayback => Some(source_freshness_label(
+                rec,
+                now_mono_ms,
+                LECTURE_FRESHNESS_TTL_MS,
+            )),
+            _ => Some(if rec.is_open() { "live" } else { "closed" }.to_string()),
+        };
         streams.push(StreamStatus {
             stream_key: rec.stream_key.clone(),
             kind: rec.kind,
@@ -2516,6 +3384,8 @@ fn build_status(pause: &PausedSetting, recorders: &[&StreamRecorder]) -> AgentSt
             current_subject: state.and_then(|s| s.subject_key.clone()),
             covered_until_offset_ms: rec.covered_until_offset_ms(),
             last_commit_utc_ms: rec.last_commit_utc_ms,
+            last_observed_utc_ms: rec.last_observed_utc_ms,
+            freshness,
         });
     }
 
@@ -2524,9 +3394,11 @@ fn build_status(pause: &PausedSetting, recorders: &[&StreamRecorder]) -> AgentSt
         pid: std::process::id(),
         paused: pause.paused,
         paused_until_utc_ms: pause.until_utc_ms,
-        queue_drops: hook_drop_count(),
+        queue_drops: hook_drop_count() + inbox_drops,
         ingest_failures,
         last_commit_utc_ms,
         streams,
+        gap_recoveries,
+        external_sources,
     }
 }

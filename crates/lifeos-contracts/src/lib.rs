@@ -458,10 +458,48 @@ impl IngestError {
     }
 }
 
+pub fn canonical_json_string(value: &serde_json::Value) -> Result<String, IngestError> {
+    reject_floats(value)?;
+    let normalized = sort_json_keys(value);
+    serde_json::to_string(&normalized).map_err(|e| IngestError::Invalid {
+        code: "CANONICALIZE_ERROR",
+        detail: e.to_string(),
+    })
+}
+
+pub fn canonical_digest_hex(value: &serde_json::Value) -> Result<String, IngestError> {
+    let raw = canonical_json_string(value)?;
+    let mut hasher = Sha256::new();
+    hasher.update(raw.as_bytes());
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn sort_json_keys(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(sort_json_keys).collect())
+        }
+        serde_json::Value::Object(obj) => {
+            let mut sorted = BTreeMap::new();
+            for (k, v) in obj {
+                sorted.insert(k.clone(), sort_json_keys(v));
+            }
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            serde_json::Value::Object(out)
+        }
+        _ => value.clone(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope<T> {
     pub v: u16,
     pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
     pub body: T,
 }
 
@@ -470,9 +508,279 @@ impl<T> Envelope<T> {
         Self {
             v: PROTOCOL_VERSION,
             id,
+            auth_token: None,
             body,
         }
     }
+
+    pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = token;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpcRole {
+    Owner,
+    DashboardReadonly,
+    BrowserWriter,
+    StudentTrackerWriter,
+}
+
+impl IpcRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::DashboardReadonly => "dashboard_readonly",
+            Self::BrowserWriter => "browser_writer",
+            Self::StudentTrackerWriter => "student_tracker_writer",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "owner" => Some(Self::Owner),
+            "dashboard_readonly" => Some(Self::DashboardReadonly),
+            "browser_writer" => Some(Self::BrowserWriter),
+            "student_tracker_writer" => Some(Self::StudentTrackerWriter),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcActorInfo {
+    pub actor_id: String,
+    pub role: IpcRole,
+    pub label: String,
+    pub active: bool,
+    pub created_utc_ms: i64,
+    pub revoked_utc_ms: Option<i64>,
+    pub last_seen_utc_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalIngestOp {
+    pub source_id: String,
+    pub stream_kind: StreamKind,
+    pub epoch: String,
+    pub seq: u64,
+    pub op_id: Uuid,
+    pub canonical_digest: String,
+    pub source_version: String,
+    pub source_timestamp_utc_ms: i64,
+    #[serde(default)]
+    pub source_mono_ms: Option<i64>,
+    pub coverage: Coverage,
+    #[serde(default)]
+    pub state_key: Option<String>,
+    #[serde(default)]
+    pub subject_key: Option<String>,
+    #[serde(default)]
+    pub payload_version: u32,
+    #[serde(default)]
+    pub payload: PayloadMap,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalIngestAck {
+    pub source_id: String,
+    pub epoch: String,
+    pub seq: u64,
+    pub op_id: Uuid,
+    pub canonical_digest: String,
+    pub committed_utc_ms: i64,
+    pub duplicate: bool,
+    pub origin: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalSourceStatus {
+    pub source_id: String,
+    pub actor_id: String,
+    pub stream_kind: StreamKind,
+    pub epoch: String,
+    pub cursor: u64,
+    pub retired: bool,
+    pub source_version: String,
+    pub last_observed_utc_ms: Option<i64>,
+    pub last_committed_utc_ms: Option<i64>,
+    pub freshness: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteRangeResult {
+    pub fence_id: Uuid,
+    pub deleted_intervals: usize,
+    pub split_intervals: usize,
+    pub deleted_markers: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetentionPolicy {
+    pub detail_days: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Todo,
+    InProgress,
+    Done,
+    Archived,
+}
+
+impl TaskStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Todo => "todo",
+            Self::InProgress => "in_progress",
+            Self::Done => "done",
+            Self::Archived => "archived",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "todo" => Some(Self::Todo),
+            "in_progress" => Some(Self::InProgress),
+            "done" => Some(Self::Done),
+            "archived" => Some(Self::Archived),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSpec {
+    pub task_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub public_alias: Option<String>,
+    #[serde(default)]
+    pub alias_approved: bool,
+    pub status: TaskStatus,
+    pub revision: u64,
+    #[serde(default)]
+    pub planned_date: Option<String>,
+    #[serde(default)]
+    pub due_utc_ms: Option<i64>,
+    #[serde(default)]
+    pub subject_key: Option<String>,
+    #[serde(default)]
+    pub project_key: Option<String>,
+    #[serde(default)]
+    pub lecture_ref: Option<String>,
+    #[serde(default)]
+    pub media_ref: Option<String>,
+    #[serde(default)]
+    pub auto_complete_policy: Option<String>,
+    pub created_utc_ms: i64,
+    pub updated_utc_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskJournalEntry {
+    pub journal_id: i64,
+    pub task_id: String,
+    pub prev_status: Option<TaskStatus>,
+    pub new_status: TaskStatus,
+    pub revision: u64,
+    pub provenance: String,
+    pub note: Option<String>,
+    pub changed_utc_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LectureProgressRecord {
+    pub media_id: String,
+    pub lecture_id: String,
+    pub source_id: String,
+    #[serde(default)]
+    pub course_key: Option<String>,
+    pub media_mode: String,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+    pub resume_position_ms: i64,
+    pub verified_wall_ms: i64,
+    pub unique_coverage_ms: i64,
+    #[serde(default)]
+    pub coverage_intervals: Vec<(i64, i64)>,
+    pub completion_status: String,
+    pub completion_provenance: String,
+    pub source_revision: u64,
+    pub updated_utc_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanRevisionInfo {
+    pub plan_id: Uuid,
+    pub local_date: String,
+    pub revision: u64,
+    pub effective_utc_ms: i64,
+    pub finalized: bool,
+    pub provenance: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event_type", rename_all = "snake_case")]
+pub enum BusEventDto {
+    SnapshotPublished {
+        seq: u64,
+        as_of_ms: i64,
+    },
+    PlanUpdated {
+        local_date: String,
+        revision: u64,
+    },
+    RulesUpdated {
+        revision: u64,
+    },
+    CapturePaused {
+        paused: bool,
+    },
+    ActivityChanged {
+        app: Option<String>,
+        category: String,
+        utc_ms: i64,
+    },
+    LectureEvent {
+        lecture_id: String,
+        media_id: String,
+        state: String,
+        utc_ms: i64,
+    },
+    TaskChanged {
+        task_id: String,
+        status: TaskStatus,
+        revision: u64,
+        utc_ms: i64,
+    },
+    DeviceHealthChanged {
+        device_id: String,
+        status: String,
+        utc_ms: i64,
+    },
+    FocusChanged {
+        session_id: Option<String>,
+        state: String,
+        utc_ms: i64,
+    },
+    PrivacyChanged {
+        hidden: bool,
+        utc_ms: i64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BusPollResult {
+    pub engine_epoch: Uuid,
+    pub events: Vec<BusEventDto>,
+    pub resync_required: bool,
+    pub latest_snapshot: Option<DailySnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -579,6 +887,8 @@ pub enum Request {
         theme: WallpaperTheme,
         allow_aliases: bool,
         show_score: bool,
+        #[serde(default)]
+        monitor_id: Option<String>,
     },
     WallpaperDisable,
     WallpaperPrivacy {
@@ -629,6 +939,103 @@ pub enum Request {
         ack_safety_gate: bool,
     },
     FocusDisableRemoteControl,
+    IpcActorEnroll {
+        role: IpcRole,
+        label: String,
+    },
+    IpcActorList,
+    IpcActorRevoke {
+        actor_id: String,
+    },
+    IngestExternalOp(ExternalIngestOp),
+    ExternalSourcesList,
+    DeleteRange {
+        from_utc_ms: i64,
+        to_utc_ms: i64,
+        kind: Option<StreamKind>,
+        reason: String,
+    },
+    RetentionGet,
+    RetentionSet {
+        detail_days: Option<u32>,
+    },
+    TaskCreate {
+        title: String,
+        #[serde(default)]
+        public_alias: Option<String>,
+        #[serde(default)]
+        alias_approved: bool,
+        #[serde(default)]
+        planned_date: Option<String>,
+        #[serde(default)]
+        due_utc_ms: Option<i64>,
+        #[serde(default)]
+        subject_key: Option<String>,
+        #[serde(default)]
+        project_key: Option<String>,
+        #[serde(default)]
+        lecture_ref: Option<String>,
+        #[serde(default)]
+        media_ref: Option<String>,
+        #[serde(default)]
+        auto_complete_policy: Option<String>,
+    },
+    TaskUpdate {
+        task_id: String,
+        expected_revision: u64,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        public_alias: Option<Option<String>>,
+        #[serde(default)]
+        alias_approved: Option<bool>,
+        #[serde(default)]
+        status: Option<TaskStatus>,
+        #[serde(default)]
+        planned_date: Option<Option<String>>,
+        #[serde(default)]
+        due_utc_ms: Option<Option<i64>>,
+        #[serde(default)]
+        subject_key: Option<Option<String>>,
+        #[serde(default)]
+        project_key: Option<Option<String>>,
+        #[serde(default)]
+        lecture_ref: Option<Option<String>>,
+        #[serde(default)]
+        media_ref: Option<Option<String>>,
+        #[serde(default)]
+        auto_complete_policy: Option<Option<String>>,
+        #[serde(default)]
+        provenance: Option<String>,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    TaskList {
+        #[serde(default)]
+        planned_date: Option<String>,
+        #[serde(default)]
+        status: Option<TaskStatus>,
+        #[serde(default)]
+        lecture_ref: Option<String>,
+    },
+    TaskJournal {
+        task_id: String,
+    },
+    PlanRevisions {
+        local_date: String,
+    },
+    LectureProgressList {
+        #[serde(default)]
+        lecture_id: Option<String>,
+    },
+    BusSubscribe,
+    BusUnsubscribe {
+        subscriber_id: u64,
+    },
+    BusPoll {
+        subscriber_id: u64,
+    },
+    WallpaperMonitors,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -686,6 +1093,8 @@ pub struct SnapshotStudy {
     pub aligned_ms: Option<i64>,
     pub target_ms: Option<i64>,
     pub coverage: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_total_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -800,6 +1209,10 @@ pub struct WallpaperOwnershipRecord {
     pub last_applied_path: Option<String>,
     pub owned: bool,
     pub updated_utc_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -845,6 +1258,10 @@ pub struct StreamStatus {
     pub current_subject: Option<String>,
     pub covered_until_offset_ms: Option<i64>,
     pub last_commit_utc_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_observed_utc_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freshness: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -857,6 +1274,10 @@ pub struct AgentStatus {
     pub ingest_failures: u64,
     pub last_commit_utc_ms: Option<i64>,
     pub streams: Vec<StreamStatus>,
+    #[serde(default)]
+    pub gap_recoveries: u64,
+    #[serde(default)]
+    pub external_sources: Vec<ExternalSourceStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -926,10 +1347,54 @@ pub enum Response {
         rows: Vec<OutboxRowInfo>,
     },
     AutomationDryRun(AutomationDryRunResult),
+    IpcActorEnrolled {
+        actor: IpcActorInfo,
+        token: String,
+    },
+    IpcActors {
+        actors: Vec<IpcActorInfo>,
+    },
+    ExternalIngestAck(ExternalIngestAck),
+    ExternalSources {
+        sources: Vec<ExternalSourceStatus>,
+    },
+    DeleteRange(DeleteRangeResult),
+    Retention(RetentionPolicy),
+    Task(TaskSpec),
+    Tasks {
+        tasks: Vec<TaskSpec>,
+    },
+    TaskJournal {
+        entries: Vec<TaskJournalEntry>,
+    },
+    PlanRevisions {
+        revisions: Vec<PlanRevisionInfo>,
+    },
+    LectureProgress {
+        items: Vec<LectureProgressRecord>,
+    },
+    BusSubscribed {
+        subscriber_id: u64,
+        engine_epoch: Uuid,
+    },
+    BusPoll(BusPollResult),
+    WallpaperMonitors {
+        monitors: Vec<MonitorInfo>,
+    },
     Error {
         code: String,
         message: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub monitor_id: String,
+    pub width: i32,
+    pub height: i32,
+    pub work: (i32, i32, i32, i32),
+    pub compatible: bool,
+    pub compatibility_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1272,5 +1737,38 @@ mod tests {
                 serde_json::from_str(&encoded).expect("deserialize v2 response");
             assert_eq!(env, decoded);
         }
+    }
+
+    #[test]
+    fn canonical_json_and_digest_matches_cross_language_golden_vector() {
+        // Golden vector shared across Rust, TypeScript (browser + Student Tracker), and Kotlin (ArrestMe).
+        let v1 = serde_json::json!({
+            "z": 1,
+            "a": { "d": true, "b": "lifeos", "c": [3, 2, 1] },
+            "m": null
+        });
+        let v2 = serde_json::json!({
+            "m": null,
+            "a": { "b": "lifeos", "c": [3, 2, 1], "d": true },
+            "z": 1
+        });
+        let c1 = canonical_json_string(&v1).unwrap();
+        let c2 = canonical_json_string(&v2).unwrap();
+        assert_eq!(
+            c1,
+            r#"{"a":{"b":"lifeos","c":[3,2,1],"d":true},"m":null,"z":1}"#
+        );
+        assert_eq!(c1, c2);
+        let d1 = canonical_digest_hex(&v1).unwrap();
+        let d2 = canonical_digest_hex(&v2).unwrap();
+        assert_eq!(d1, d2);
+        assert_eq!(d1.len(), 64);
+
+        // Floats rejected in canonical payloads
+        let bad = serde_json::json!({"rate": 1.25});
+        assert_eq!(
+            canonical_json_string(&bad).unwrap_err().code(),
+            "FLOAT_NOT_ALLOWED"
+        );
     }
 }

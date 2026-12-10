@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use clap::{Parser, Subcommand, ValueEnum};
 use lifeos_contracts::{
-    DailyPlanSpec, PlanOutcomeSpec, Request, Response, StreamKind, WallpaperTheme,
+    DailyPlanSpec, IpcRole, PlanOutcomeSpec, Request, Response, StreamKind, TaskStatus,
+    WallpaperTheme,
 };
-use lifeos_ipc::{IpcError, call_pipe};
+use lifeos_ipc::{IpcError, call_pipe, default_data_dir, save_protected_token, scoped_token_path};
 use lifeos_windows::current_user_sid_string;
 use uuid::Uuid;
 
@@ -131,8 +132,145 @@ enum Commands {
         #[command(subcommand)]
         action: FocusAction,
     },
+    /// Manage scoped IPC app enrollments (browser, Student Tracker, dashboard)
+    IpcActor {
+        #[command(subcommand)]
+        action: IpcActorAction,
+    },
+    /// Delete activity detail in a time range with a resurrection fence
+    DeleteRange {
+        #[arg(long, value_name = "ISO_LOCAL")]
+        from: String,
+        #[arg(long, value_name = "ISO_LOCAL")]
+        to: String,
+        #[arg(long, value_enum)]
+        stream: Option<CliStream>,
+        #[arg(long, default_value = "owner_request")]
+        reason: String,
+    },
+    /// Configure detail retention policy (days)
+    Retention {
+        #[command(subcommand)]
+        action: RetentionAction,
+    },
+    /// Manage LifeOS-native tasks (single source of truth)
+    Task {
+        #[command(subcommand)]
+        action: TaskAction,
+    },
+    /// Inspect verified lecture progress records
+    LectureProgress {
+        #[arg(long)]
+        lecture_id: Option<String>,
+    },
+    /// Inspect external producer health and cursors
+    ExternalSources,
     /// Remove OS autostart and browser native-host registrations (preserves database)
     UninstallRegistration,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliIpcRole {
+    BrowserWriter,
+    StudentTrackerWriter,
+    DashboardReadonly,
+}
+
+impl From<CliIpcRole> for IpcRole {
+    fn from(v: CliIpcRole) -> Self {
+        match v {
+            CliIpcRole::BrowserWriter => Self::BrowserWriter,
+            CliIpcRole::StudentTrackerWriter => Self::StudentTrackerWriter,
+            CliIpcRole::DashboardReadonly => Self::DashboardReadonly,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum IpcActorAction {
+    Enroll {
+        #[arg(long, value_enum)]
+        role: CliIpcRole,
+        #[arg(long)]
+        label: String,
+        /// Optional DPAPI token filename (e.g. 'browser' or 'student_tracker') saved under %LOCALAPPDATA%\LifeOS\auth\
+        #[arg(long)]
+        save_scoped: Option<String>,
+    },
+    List,
+    Revoke {
+        actor_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum RetentionAction {
+    Show,
+    Set {
+        #[arg(long)]
+        days: Option<u32>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliTaskStatus {
+    Todo,
+    InProgress,
+    Done,
+    Archived,
+}
+
+impl From<CliTaskStatus> for TaskStatus {
+    fn from(v: CliTaskStatus) -> Self {
+        match v {
+            CliTaskStatus::Todo => Self::Todo,
+            CliTaskStatus::InProgress => Self::InProgress,
+            CliTaskStatus::Done => Self::Done,
+            CliTaskStatus::Archived => Self::Archived,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum TaskAction {
+    Create {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        date: Option<String>,
+        #[arg(long)]
+        alias: Option<String>,
+        #[arg(long)]
+        approve_alias: bool,
+        #[arg(long)]
+        subject: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        lecture_ref: Option<String>,
+        #[arg(long)]
+        media_ref: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        date: Option<String>,
+        #[arg(long, value_enum)]
+        status: Option<CliTaskStatus>,
+        #[arg(long)]
+        lecture_ref: Option<String>,
+    },
+    SetStatus {
+        task_id: String,
+        #[arg(long)]
+        expected_revision: u64,
+        #[arg(long, value_enum)]
+        status: CliTaskStatus,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    Journal {
+        task_id: String,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -697,6 +835,7 @@ fn run(cli: Cli) -> i32 {
                             theme: theme.into(),
                             allow_aliases,
                             show_score,
+                            monitor_id: None,
                         },
                         print_response,
                     ),
@@ -810,6 +949,167 @@ fn run(cli: Cli) -> i32 {
                         rpc(&sid, Request::FocusDisableRemoteControl, print_response)
                     }
                 },
+                Commands::IpcActor { action } => match action {
+                    IpcActorAction::Enroll {
+                        role,
+                        label,
+                        save_scoped,
+                    } => {
+                        let req = Request::IpcActorEnroll {
+                            role: role.into(),
+                            label,
+                        };
+                        match call_pipe(&sid, req) {
+                            Ok(Response::IpcActorEnrolled { actor, token }) => {
+                                if let Some(ref name) = save_scoped {
+                                    let path = scoped_token_path(&default_data_dir(), name);
+                                    if let Err(e) = save_protected_token(&path, &token) {
+                                        eprintln!("failed to save DPAPI token: {e}");
+                                        1
+                                    } else {
+                                        println!(
+                                            "enrolled actor_id={} role={} saved_dpapi={}",
+                                            actor.actor_id,
+                                            actor.role.as_str(),
+                                            path.display()
+                                        );
+                                        0
+                                    }
+                                } else {
+                                    println!(
+                                        "enrolled actor_id={} role={} token={}",
+                                        actor.actor_id,
+                                        actor.role.as_str(),
+                                        token
+                                    );
+                                    0
+                                }
+                            }
+                            Ok(other) => {
+                                print_response(other);
+                                0
+                            }
+                            Err(e) => {
+                                eprintln!("ipc error: {e}");
+                                1
+                            }
+                        }
+                    }
+                    IpcActorAction::List => rpc(&sid, Request::IpcActorList, print_response),
+                    IpcActorAction::Revoke { actor_id } => {
+                        rpc(&sid, Request::IpcActorRevoke { actor_id }, print_response)
+                    }
+                },
+                Commands::DeleteRange {
+                    from,
+                    to,
+                    stream,
+                    reason,
+                } => {
+                    let from_ms = parse_local_iso(&from).unwrap_or_else(|e| {
+                        eprintln!("invalid --from: {e}");
+                        std::process::exit(2);
+                    });
+                    let to_ms = parse_local_iso(&to).unwrap_or_else(|e| {
+                        eprintln!("invalid --to: {e}");
+                        std::process::exit(2);
+                    });
+                    rpc(
+                        &sid,
+                        Request::DeleteRange {
+                            from_utc_ms: from_ms,
+                            to_utc_ms: to_ms,
+                            kind: stream.map(Into::into),
+                            reason,
+                        },
+                        print_response,
+                    )
+                }
+                Commands::Retention { action } => match action {
+                    RetentionAction::Show => rpc(&sid, Request::RetentionGet, print_response),
+                    RetentionAction::Set { days } => rpc(
+                        &sid,
+                        Request::RetentionSet { detail_days: days },
+                        print_response,
+                    ),
+                },
+                Commands::Task { action } => match action {
+                    TaskAction::Create {
+                        title,
+                        date,
+                        alias,
+                        approve_alias,
+                        subject,
+                        project,
+                        lecture_ref,
+                        media_ref,
+                    } => rpc(
+                        &sid,
+                        Request::TaskCreate {
+                            title,
+                            public_alias: alias,
+                            alias_approved: approve_alias,
+                            planned_date: date,
+                            due_utc_ms: None,
+                            subject_key: subject,
+                            project_key: project,
+                            lecture_ref,
+                            media_ref,
+                            auto_complete_policy: None,
+                        },
+                        print_response,
+                    ),
+                    TaskAction::List {
+                        date,
+                        status,
+                        lecture_ref,
+                    } => rpc(
+                        &sid,
+                        Request::TaskList {
+                            planned_date: date,
+                            status: status.map(Into::into),
+                            lecture_ref,
+                        },
+                        print_response,
+                    ),
+                    TaskAction::SetStatus {
+                        task_id,
+                        expected_revision,
+                        status,
+                        note,
+                    } => rpc(
+                        &sid,
+                        Request::TaskUpdate {
+                            task_id,
+                            expected_revision,
+                            title: None,
+                            public_alias: None,
+                            alias_approved: None,
+                            status: Some(status.into()),
+                            planned_date: None,
+                            due_utc_ms: None,
+                            subject_key: None,
+                            project_key: None,
+                            lecture_ref: None,
+                            media_ref: None,
+                            auto_complete_policy: None,
+                            provenance: Some("owner_cli".to_string()),
+                            note,
+                        },
+                        print_response,
+                    ),
+                    TaskAction::Journal { task_id } => {
+                        rpc(&sid, Request::TaskJournal { task_id }, print_response)
+                    }
+                },
+                Commands::LectureProgress { lecture_id } => rpc(
+                    &sid,
+                    Request::LectureProgressList { lecture_id },
+                    print_response,
+                ),
+                Commands::ExternalSources => {
+                    rpc(&sid, Request::ExternalSourcesList, print_response)
+                }
                 Commands::Start
                 | Commands::Autostart { .. }
                 | Commands::NativeHost { .. }
@@ -1073,6 +1373,152 @@ fn print_response(resp: Response) {
                 "dry_run would_fire={} reason={} actions={:?}",
                 d.would_fire, d.reason, d.actions
             );
+        }
+        Response::IpcActorEnrolled { actor, .. } => {
+            println!(
+                "enrolled actor_id={} role={}",
+                actor.actor_id,
+                actor.role.as_str()
+            );
+        }
+        Response::IpcActors { actors } => {
+            for a in actors {
+                println!(
+                    "actor={} role={} active={} label={:?} last_seen={:?}",
+                    a.actor_id,
+                    a.role.as_str(),
+                    a.active,
+                    a.label,
+                    a.last_seen_utc_ms
+                );
+            }
+        }
+        Response::ExternalIngestAck(ack) => {
+            println!(
+                "external_ack source={} epoch={} seq={} duplicate={} origin={}",
+                ack.source_id, ack.epoch, ack.seq, ack.duplicate, ack.origin
+            );
+        }
+        Response::ExternalSources { sources } => {
+            if sources.is_empty() {
+                println!("(no external sources)");
+            } else {
+                for s in sources {
+                    println!(
+                        "source={} kind={} epoch={} cursor={} freshness={} version={} last_committed={:?}",
+                        s.source_id,
+                        s.stream_kind.as_str(),
+                        s.epoch,
+                        s.cursor,
+                        s.freshness,
+                        s.source_version,
+                        s.last_committed_utc_ms
+                    );
+                }
+            }
+        }
+        Response::DeleteRange(r) => {
+            println!(
+                "deleted fence={} deleted_intervals={} split_intervals={} deleted_markers={}",
+                r.fence_id, r.deleted_intervals, r.split_intervals, r.deleted_markers
+            );
+        }
+        Response::Retention(r) => {
+            println!("retention detail_days={:?}", r.detail_days);
+        }
+        Response::Task(t) => {
+            println!(
+                "task={} rev={} status={} date={:?} title={:?} lecture_ref={:?}",
+                t.task_id,
+                t.revision,
+                t.status.as_str(),
+                t.planned_date,
+                t.title,
+                t.lecture_ref
+            );
+        }
+        Response::Tasks { tasks } => {
+            if tasks.is_empty() {
+                println!("(no tasks)");
+            } else {
+                for t in tasks {
+                    println!(
+                        "task={} rev={} status={} date={:?} title={:?} lecture_ref={:?}",
+                        t.task_id,
+                        t.revision,
+                        t.status.as_str(),
+                        t.planned_date,
+                        t.title,
+                        t.lecture_ref
+                    );
+                }
+            }
+        }
+        Response::TaskJournal { entries } => {
+            for e in entries {
+                println!(
+                    "journal#{} rev={} {:?}->{:?} prov={} at={}",
+                    e.journal_id,
+                    e.revision,
+                    e.prev_status,
+                    e.new_status,
+                    e.provenance,
+                    e.changed_utc_ms
+                );
+            }
+        }
+        Response::PlanRevisions { revisions } => {
+            for r in revisions {
+                println!(
+                    "plan={} date={} rev={} finalized={} prov={} effective={}",
+                    r.plan_id,
+                    r.local_date,
+                    r.revision,
+                    r.finalized,
+                    r.provenance,
+                    r.effective_utc_ms
+                );
+            }
+        }
+        Response::LectureProgress { items } => {
+            if items.is_empty() {
+                println!("(no lecture progress)");
+            } else {
+                for l in items {
+                    println!(
+                        "media={} lecture={} mode={} wall_min={} unique_cov_min={} status={} prov={}",
+                        l.media_id,
+                        l.lecture_id,
+                        l.media_mode,
+                        l.verified_wall_ms / 60_000,
+                        l.unique_coverage_ms / 60_000,
+                        l.completion_status,
+                        l.completion_provenance
+                    );
+                }
+            }
+        }
+        Response::BusSubscribed {
+            subscriber_id,
+            engine_epoch,
+        } => {
+            println!("subscribed id={subscriber_id} epoch={engine_epoch}");
+        }
+        Response::BusPoll(p) => {
+            println!(
+                "bus_poll epoch={} events={} resync_required={}",
+                p.engine_epoch,
+                p.events.len(),
+                p.resync_required
+            );
+        }
+        Response::WallpaperMonitors { monitors } => {
+            for m in monitors {
+                println!(
+                    "monitor={} {}x{} work={:?} compatible={}",
+                    m.monitor_id, m.width, m.height, m.work, m.compatible
+                );
+            }
         }
         Response::Timeline(_) | Response::Snapshot(_) => {}
         Response::Error { code, message } => {
