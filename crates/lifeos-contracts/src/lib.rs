@@ -28,6 +28,15 @@ impl Platform {
             Self::Other => "other",
         }
     }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "windows" => Some(Self::Windows),
+            "android" => Some(Self::Android),
+            "other" => Some(Self::Other),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -466,7 +475,7 @@ impl<T> Envelope<T> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     Health {
@@ -494,6 +503,268 @@ pub enum Request {
         to_utc_ms: i64,
         path: String,
     },
+    IngestBrowser {
+        browser_family: String,
+        profile_id: String,
+        window_focused: bool,
+        coverage: Coverage,
+        domain: Option<String>,
+        route_key: Option<String>,
+        rule_version: u64,
+        media_playing: bool,
+        progress_observed: bool,
+        page_visible: bool,
+        reason: Option<String>,
+        timestamp_utc_ms: i64,
+    },
+    IngestLecture {
+        surface_app: String,
+        subject_key: String,
+        state: String,
+        course: Option<String>,
+        visible: bool,
+        progress_observed: bool,
+        position_ms: Option<i64>,
+        length_ms: Option<i64>,
+        timestamp_utc_ms: i64,
+    },
+    PlanSet {
+        local_date: String,
+        expected_revision: Option<u64>,
+        plan: DailyPlanSpec,
+    },
+    PlanGet {
+        local_date: String,
+    },
+    PlanFinalize {
+        local_date: String,
+        expected_revision: u64,
+    },
+    Snapshot {
+        local_date: Option<String>,
+        #[serde(default)]
+        include_score: bool,
+    },
+    RulesGet,
+    RulesSet {
+        expected_revision: Option<u64>,
+        rules_json: String,
+    },
+    OverrideAdd {
+        start_utc_ms: i64,
+        end_utc_ms: i64,
+        device_only: bool,
+        category: String,
+        project: Option<String>,
+        note: Option<String>,
+    },
+    ManualAdd {
+        start_utc_ms: i64,
+        end_utc_ms: i64,
+        category: String,
+        project: Option<String>,
+        alignment: String,
+        confirmed: bool,
+        note: Option<String>,
+    },
+    WallpaperStatus,
+    WallpaperPreview {
+        path: String,
+        theme: WallpaperTheme,
+        allow_aliases: bool,
+        show_score: bool,
+        local_date: Option<String>,
+    },
+    WallpaperEnable {
+        theme: WallpaperTheme,
+        allow_aliases: bool,
+        show_score: bool,
+    },
+    WallpaperDisable,
+    WallpaperPrivacy {
+        hidden: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WallpaperTheme {
+    #[default]
+    Midnight,
+    Paper,
+}
+
+impl WallpaperTheme {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Midnight => "midnight",
+            Self::Paper => "paper",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanOutcomeSpec {
+    pub task_id: String,
+    pub source_app: String,
+    pub weight: f64,
+    pub progress: Option<f64>,
+    pub public_alias: Option<String>,
+    pub alias_approved: bool,
+    pub status_text: String,
+    pub source_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DailyPlanSpec {
+    pub plan_id: Uuid,
+    pub local_date: String,
+    pub timezone: String,
+    pub revision: u64,
+    pub windows: Vec<(i64, i64)>,
+    pub breaks: Vec<(i64, i64)>,
+    pub target_ms: i64,
+    pub allowed_categories: Vec<String>,
+    pub allowed_projects: Vec<String>,
+    pub blocked_categories: Vec<String>,
+    pub include_confirmed_self_report: bool,
+    pub rest_day: bool,
+    pub finalized: bool,
+    pub outcomes: Vec<PlanOutcomeSpec>,
+    pub weights: BTreeMap<String, f64>,
+    pub coverage_gate: f64,
+    pub policy_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotStudy {
+    pub aligned_ms: Option<i64>,
+    pub target_ms: Option<i64>,
+    pub coverage: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotOutcomes {
+    pub completed: Option<u64>,
+    pub planned: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotFocus {
+    pub state: String,
+    pub phone_actual: String,
+    pub phone_confirmed_fresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotHealth {
+    pub desktop: String,
+    pub browser: String,
+    pub student_tracker: String,
+    pub android: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotTask {
+    pub task_id: String,
+    pub status: String,
+    pub public_alias: Option<String>,
+    pub alias_approved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotScore {
+    pub status: String,
+    pub value: Option<f64>,
+    pub lower: Option<f64>,
+    pub upper: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotPrivacy {
+    pub projection: String,
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DailySnapshot {
+    pub schema_version: u32,
+    pub engine_epoch: Uuid,
+    pub snapshot_seq: u64,
+    pub local_date: String,
+    pub zone: String,
+    pub as_of_ms: i64,
+    pub plan_status: String,
+    pub plan_revision: u64,
+    pub rule_version: u64,
+    pub study: SnapshotStudy,
+    pub outcomes: SnapshotOutcomes,
+    pub focus: SnapshotFocus,
+    pub health: SnapshotHealth,
+    pub wallpaper_tasks: Vec<SnapshotTask>,
+    pub score: SnapshotScore,
+    pub privacy: SnapshotPrivacy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FusionIntervalRow {
+    pub interval_id: i64,
+    pub device_id: Uuid,
+    pub platform: Platform,
+    pub stream_key: String,
+    pub kind: StreamKind,
+    pub generation_id: Uuid,
+    pub start_utc_ms: i64,
+    pub end_utc_ms: i64,
+    pub coverage: Coverage,
+    pub state_key: Option<String>,
+    pub subject_key: Option<String>,
+    pub payload_json: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverrideRecord {
+    pub override_id: Uuid,
+    pub device_id: Option<Uuid>,
+    pub start_utc_ms: i64,
+    pub end_utc_ms: i64,
+    pub category_key: String,
+    pub project_key: Option<String>,
+    pub created_utc_ms: i64,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualRecord {
+    pub record_id: Uuid,
+    pub start_utc_ms: i64,
+    pub end_utc_ms: i64,
+    pub category_key: String,
+    pub project_key: Option<String>,
+    pub alignment: String,
+    pub confirmed: bool,
+    pub created_utc_ms: i64,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WallpaperOwnershipRecord {
+    pub monitor_id: String,
+    pub original_path: String,
+    pub last_applied_path: Option<String>,
+    pub owned: bool,
+    pub updated_utc_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WallpaperStatusInfo {
+    pub enabled: bool,
+    pub privacy_hidden: bool,
+    pub theme: WallpaperTheme,
+    pub allow_aliases: bool,
+    pub show_score: bool,
+    pub owned_monitors: Vec<WallpaperOwnershipRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -564,7 +835,7 @@ pub struct TimelinePage {
     pub next_after_interval_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
     Health(HealthReport),
@@ -582,6 +853,20 @@ pub enum Response {
         path: String,
         intervals_exported: usize,
         markers_exported: usize,
+    },
+    Plan {
+        plan: Option<DailyPlanSpec>,
+    },
+    Snapshot(DailySnapshot),
+    Rules {
+        revision: u64,
+        rules_json: String,
+    },
+    WallpaperStatus(WallpaperStatusInfo),
+    WallpaperPreviewResult {
+        path: String,
+        width: u32,
+        height: u32,
     },
     Error {
         code: String,
@@ -688,5 +973,39 @@ mod tests {
         let batch_rt: Batch =
             serde_json::from_str(&serde_json::to_string(&batch).unwrap()).unwrap();
         assert_eq!(batch.digest().unwrap(), batch_rt.digest().unwrap());
+    }
+
+    #[test]
+    fn response_plan_none_and_some_round_trip() {
+        let empty = Envelope::new(1, Response::Plan { plan: None });
+        let json_empty = serde_json::to_string(&empty).expect("serialize empty Plan");
+        let parsed_empty: Envelope<Response> =
+            serde_json::from_str(&json_empty).expect("deserialize empty Plan");
+        assert_eq!(empty, parsed_empty);
+
+        let spec = DailyPlanSpec {
+            plan_id: Uuid::nil(),
+            local_date: "2026-12-10".to_string(),
+            timezone: "Africa/Cairo".to_string(),
+            revision: 1,
+            windows: vec![(0, 3_600_000)],
+            breaks: vec![],
+            target_ms: 3_600_000,
+            allowed_categories: vec![],
+            allowed_projects: vec![],
+            blocked_categories: vec![],
+            include_confirmed_self_report: false,
+            rest_day: false,
+            finalized: false,
+            outcomes: vec![],
+            weights: BTreeMap::new(),
+            coverage_gate: 0.8,
+            policy_version: "1".to_string(),
+        };
+        let some = Envelope::new(2, Response::Plan { plan: Some(spec) });
+        let json_some = serde_json::to_string(&some).expect("serialize populated Plan");
+        let parsed_some: Envelope<Response> =
+            serde_json::from_str(&json_some).expect("deserialize populated Plan");
+        assert_eq!(some, parsed_some);
     }
 }

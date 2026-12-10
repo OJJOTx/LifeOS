@@ -6,8 +6,10 @@ members = [
     "crates/lifeos-core",
     "crates/lifeos-windows",
     "crates/lifeos-ipc",
+    "crates/lifeos-desktop",
     "apps/lifeos-agent",
     "apps/lifeos-cli",
+    "apps/lifeos-native-host",
 ]
 
 [workspace.package]
@@ -16,13 +18,17 @@ edition = "2024"
 license = "LicenseRef-AllRightsReserved"
 
 [workspace.dependencies]
+ab_glyph = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive"] }
+png = "0.17"
 rusqlite = { version = "0.39", features = ["bundled", "backup"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
+url = "2.5"
 uuid = { version = "1.11", features = ["v4", "v5", "serde"] }
 
 [workspace.lints.rust]

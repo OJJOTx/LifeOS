@@ -4,8 +4,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use lifeos_contracts::{
-    Ack, Batch, ClockBasis, CloseReason, Coverage, HealthReport, IngestError, MAX_TIMELINE_LIMIT,
-    MIN_SQLITE_VERSION_NUMBER, Platform, StreamHealth, StreamKind, TimelinePage, TimelineRow,
+    Ack, Batch, ClockBasis, CloseReason, Coverage, DailyPlanSpec, FusionIntervalRow, HealthReport,
+    IngestError, MAX_TIMELINE_LIMIT, MIN_SQLITE_VERSION_NUMBER, ManualRecord, OverrideRecord,
+    PlanOutcomeSpec, Platform, StreamHealth, StreamKind, TimelinePage, TimelineRow,
+    WallpaperOwnershipRecord,
 };
 use rusqlite::backup::Backup;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -15,7 +17,8 @@ use uuid::Uuid;
 pub mod algebra;
 
 const MIGRATION_001: &str = include_str!("../migrations/001_initial.sql");
-const SCHEMA_VERSION: i32 = 1;
+const MIGRATION_002: &str = include_str!("../migrations/002_v1_plans_and_rules.sql");
+const SCHEMA_VERSION: i32 = 2;
 
 pub struct Storage {
     conn: Connection,
@@ -872,6 +875,554 @@ impl Storage {
             .map_err(map_sqlite_err)?;
         Ok(())
     }
+
+    pub fn get_latest_rules(&self) -> Result<Option<(u64, String)>, IngestError> {
+        self.conn
+            .query_row(
+                "SELECT revision, rules_json FROM rule_revisions ORDER BY revision DESC LIMIT 1",
+                [],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)),
+            )
+            .optional()
+            .map_err(map_sqlite_err)
+    }
+
+    pub fn save_rules(
+        &mut self,
+        expected_revision: Option<u64>,
+        rules_json: &str,
+        now_utc_ms: i64,
+    ) -> Result<u64, IngestError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        let current: Option<u64> = tx
+            .query_row("SELECT max(revision) FROM rule_revisions", [], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
+            .map_err(map_sqlite_err)?
+            .map(|v| v as u64);
+
+        if let Some(exp) = expected_revision
+            && current != Some(exp)
+        {
+            return Err(IngestError::Conflict);
+        }
+        let next_rev = current.unwrap_or(0) + 1;
+        tx.execute(
+            "INSERT INTO rule_revisions (revision, rules_json, updated_utc_ms) VALUES (?1, ?2, ?3)",
+            params![next_rev as i64, rules_json, now_utc_ms],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(next_rev)
+    }
+
+    pub fn get_plan(&self, local_date: &str) -> Result<Option<DailyPlanSpec>, IngestError> {
+        let row: Option<(String, u64, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT plan_id, revision, plan_json, finalized
+                 FROM daily_plans WHERE local_date = ?1",
+                params![local_date],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+
+        let Some((plan_id_str, revision, plan_json, finalized)) = row else {
+            return Ok(None);
+        };
+        let mut plan: DailyPlanSpec = serde_json::from_str(&plan_json).map_err(|e| {
+            IngestError::Storage(format!("corrupt daily_plan json for {local_date}: {e}"))
+        })?;
+        plan.revision = revision;
+        plan.finalized = finalized != 0;
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT task_id, source_app, weight, progress, public_alias,
+                        alias_approved, status_text, source_revision
+                 FROM plan_outcomes WHERE plan_id = ?1 ORDER BY task_id ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let outcomes = stmt
+            .query_map(params![&plan_id_str], |r| {
+                Ok(PlanOutcomeSpec {
+                    task_id: r.get(0)?,
+                    source_app: r.get(1)?,
+                    weight: r.get(2)?,
+                    progress: r.get(3)?,
+                    public_alias: r.get(4)?,
+                    alias_approved: r.get::<_, i64>(5)? != 0,
+                    status_text: r.get(6)?,
+                    source_revision: r.get::<_, i64>(7)? as u64,
+                })
+            })
+            .map_err(map_sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?;
+        plan.outcomes = outcomes;
+        Ok(Some(plan))
+    }
+
+    pub fn upsert_plan(
+        &mut self,
+        expected_revision: Option<u64>,
+        plan: &DailyPlanSpec,
+        now_utc_ms: i64,
+    ) -> Result<DailyPlanSpec, IngestError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+
+        let existing: Option<(String, u64, i64)> = tx
+            .query_row(
+                "SELECT plan_id, revision, finalized FROM daily_plans WHERE local_date = ?1",
+                params![&plan.local_date],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?)),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+
+        let (plan_id_str, next_rev) = match existing {
+            Some((pid, cur_rev, finalized)) => {
+                if expected_revision != Some(cur_rev) {
+                    return Err(IngestError::Conflict);
+                }
+                if finalized != 0 {
+                    return Err(IngestError::Invalid {
+                        code: "PLAN_FINALIZED",
+                        detail: "cannot edit finalized plan without explicit unfinalize"
+                            .to_string(),
+                    });
+                }
+                (pid, cur_rev + 1)
+            }
+            None => {
+                if let Some(exp) = expected_revision
+                    && exp != 0
+                {
+                    return Err(IngestError::Conflict);
+                }
+                (plan.plan_id.to_string(), 1)
+            }
+        };
+
+        let mut stored = plan.clone();
+        stored.plan_id = Uuid::parse_str(&plan_id_str)
+            .map_err(|e| IngestError::Storage(format!("invalid plan_id in db: {e}")))?;
+        stored.revision = next_rev;
+        let json = serde_json::to_string(&stored)
+            .map_err(|e| IngestError::Storage(format!("serialize plan: {e}")))?;
+
+        tx.execute(
+            "INSERT INTO daily_plans (plan_id, local_date, timezone, revision, plan_json, finalized, updated_utc_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(local_date) DO UPDATE SET
+               timezone = excluded.timezone,
+               revision = excluded.revision,
+               plan_json = excluded.plan_json,
+               finalized = excluded.finalized,
+               updated_utc_ms = excluded.updated_utc_ms",
+            params![
+                &plan_id_str,
+                &stored.local_date,
+                &stored.timezone,
+                next_rev as i64,
+                &json,
+                i64::from(stored.finalized),
+                now_utc_ms
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+
+        tx.execute(
+            "DELETE FROM plan_outcomes WHERE plan_id = ?1",
+            params![&plan_id_str],
+        )
+        .map_err(map_sqlite_err)?;
+        for o in &stored.outcomes {
+            tx.execute(
+                "INSERT INTO plan_outcomes
+                 (outcome_id, plan_id, task_id, source_app, weight, progress,
+                  public_alias, alias_approved, status_text, source_revision, updated_utc_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    &plan_id_str,
+                    &o.task_id,
+                    &o.source_app,
+                    o.weight,
+                    o.progress,
+                    &o.public_alias,
+                    i64::from(o.alias_approved),
+                    &o.status_text,
+                    o.source_revision as i64,
+                    now_utc_ms
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        }
+
+        tx.commit().map_err(map_sqlite_err)?;
+        Ok(stored)
+    }
+
+    pub fn finalize_plan(
+        &mut self,
+        local_date: &str,
+        expected_revision: u64,
+        now_utc_ms: i64,
+    ) -> Result<DailyPlanSpec, IngestError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+        let row: Option<(String, u64)> = tx
+            .query_row(
+                "SELECT plan_id, revision FROM daily_plans WHERE local_date = ?1",
+                params![local_date],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()
+            .map_err(map_sqlite_err)?;
+        let Some((_pid, cur_rev)) = row else {
+            return Err(IngestError::Invalid {
+                code: "PLAN_NOT_FOUND",
+                detail: format!("no plan for {local_date}"),
+            });
+        };
+        if cur_rev != expected_revision {
+            return Err(IngestError::Conflict);
+        }
+        tx.execute(
+            "UPDATE daily_plans SET finalized = 1, revision = revision + 1, updated_utc_ms = ?1
+             WHERE local_date = ?2",
+            params![now_utc_ms, local_date],
+        )
+        .map_err(map_sqlite_err)?;
+        tx.commit().map_err(map_sqlite_err)?;
+        self.get_plan(local_date)?
+            .ok_or_else(|| IngestError::Storage("plan vanished after finalize".to_string()))
+    }
+
+    pub fn list_overrides(
+        &self,
+        from_utc_ms: i64,
+        to_utc_ms: i64,
+    ) -> Result<Vec<OverrideRecord>, IngestError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT override_id, device_id, start_utc_ms, end_utc_ms,
+                        category_key, project_key, created_utc_ms, note
+                 FROM activity_overrides
+                 WHERE end_utc_ms > ?1 AND start_utc_ms < ?2
+                 ORDER BY created_utc_ms ASC, override_id ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(params![from_utc_ms, to_utc_ms], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                ))
+            })
+            .map_err(map_sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (oid, did, start_utc_ms, end_utc_ms, category_key, project_key, created_utc_ms, note) in
+            rows
+        {
+            let override_id = Uuid::parse_str(&oid)
+                .map_err(|e| IngestError::Storage(format!("invalid override_id: {e}")))?;
+            let device_id = did
+                .as_deref()
+                .map(Uuid::parse_str)
+                .transpose()
+                .map_err(|e| IngestError::Storage(format!("invalid device_id: {e}")))?;
+            out.push(OverrideRecord {
+                override_id,
+                device_id,
+                start_utc_ms,
+                end_utc_ms,
+                category_key,
+                project_key,
+                created_utc_ms,
+                note,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn add_override(&mut self, rec: &OverrideRecord) -> Result<(), IngestError> {
+        self.conn
+            .execute(
+                "INSERT INTO activity_overrides
+                 (override_id, device_id, start_utc_ms, end_utc_ms, category_key,
+                  project_key, created_utc_ms, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    rec.override_id.to_string(),
+                    rec.device_id.map(|d| d.to_string()),
+                    rec.start_utc_ms,
+                    rec.end_utc_ms,
+                    &rec.category_key,
+                    &rec.project_key,
+                    rec.created_utc_ms,
+                    &rec.note
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    pub fn list_manual_records(
+        &self,
+        from_utc_ms: i64,
+        to_utc_ms: i64,
+    ) -> Result<Vec<ManualRecord>, IngestError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT record_id, start_utc_ms, end_utc_ms, category_key, project_key,
+                        alignment, confirmed, created_utc_ms, note
+                 FROM manual_records
+                 WHERE end_utc_ms > ?1 AND start_utc_ms < ?2
+                 ORDER BY start_utc_ms ASC, record_id ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(params![from_utc_ms, to_utc_ms], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)? != 0,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                ))
+            })
+            .map_err(map_sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (
+            rid,
+            start_utc_ms,
+            end_utc_ms,
+            category_key,
+            project_key,
+            alignment,
+            confirmed,
+            created_utc_ms,
+            note,
+        ) in rows
+        {
+            let record_id = Uuid::parse_str(&rid)
+                .map_err(|e| IngestError::Storage(format!("invalid record_id: {e}")))?;
+            out.push(ManualRecord {
+                record_id,
+                start_utc_ms,
+                end_utc_ms,
+                category_key,
+                project_key,
+                alignment,
+                confirmed,
+                created_utc_ms,
+                note,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn add_manual_record(&mut self, rec: &ManualRecord) -> Result<(), IngestError> {
+        self.conn
+            .execute(
+                "INSERT INTO manual_records
+                 (record_id, start_utc_ms, end_utc_ms, category_key, project_key,
+                  alignment, confirmed, created_utc_ms, note)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    rec.record_id.to_string(),
+                    rec.start_utc_ms,
+                    rec.end_utc_ms,
+                    &rec.category_key,
+                    &rec.project_key,
+                    &rec.alignment,
+                    i64::from(rec.confirmed),
+                    rec.created_utc_ms,
+                    &rec.note
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    pub fn list_wallpaper_ownership(&self) -> Result<Vec<WallpaperOwnershipRecord>, IngestError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT monitor_id, original_path, last_applied_path, owned, updated_utc_ms
+                 FROM wallpaper_ownership ORDER BY monitor_id ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(WallpaperOwnershipRecord {
+                    monitor_id: r.get(0)?,
+                    original_path: r.get(1)?,
+                    last_applied_path: r.get(2)?,
+                    owned: r.get::<_, i64>(3)? != 0,
+                    updated_utc_ms: r.get(4)?,
+                })
+            })
+            .map_err(map_sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?;
+        Ok(rows)
+    }
+
+    pub fn upsert_wallpaper_ownership(
+        &mut self,
+        rec: &WallpaperOwnershipRecord,
+    ) -> Result<(), IngestError> {
+        self.conn
+            .execute(
+                "INSERT INTO wallpaper_ownership
+                 (monitor_id, original_path, last_applied_path, owned, updated_utc_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(monitor_id) DO UPDATE SET
+                   original_path = excluded.original_path,
+                   last_applied_path = excluded.last_applied_path,
+                   owned = excluded.owned,
+                   updated_utc_ms = excluded.updated_utc_ms",
+                params![
+                    &rec.monitor_id,
+                    &rec.original_path,
+                    &rec.last_applied_path,
+                    i64::from(rec.owned),
+                    rec.updated_utc_ms
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    pub fn clear_wallpaper_ownership(&mut self) -> Result<(), IngestError> {
+        self.conn
+            .execute("DELETE FROM wallpaper_ownership", [])
+            .map_err(map_sqlite_err)?;
+        Ok(())
+    }
+
+    pub fn load_intervals_for_fusion(
+        &self,
+        from_utc_ms: i64,
+        to_utc_ms: i64,
+    ) -> Result<Vec<FusionIntervalRow>, IngestError> {
+        if to_utc_ms <= from_utc_ms {
+            return Err(IngestError::Invalid {
+                code: "INVALID_RANGE",
+                detail: "to_utc_ms must be > from_utc_ms".to_string(),
+            });
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT i.interval_id, d.device_id, d.platform, s.stream_key, s.kind,
+                        i.generation_id, i.start_utc_ms, i.end_utc_ms,
+                        i.coverage, i.state_key, i.subject_key, i.payload_json, i.reason
+                 FROM intervals i
+                 JOIN streams s ON s.stream_id = i.stream_id
+                 JOIN devices d ON d.device_id = s.device_id
+                 WHERE i.end_utc_ms > ?1 AND i.start_utc_ms < ?2
+                 ORDER BY i.start_utc_ms ASC, i.interval_id ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(params![from_utc_ms, to_utc_ms], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, String>(11)?,
+                    r.get::<_, Option<String>>(12)?,
+                ))
+            })
+            .map_err(map_sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (
+            interval_id,
+            dev_str,
+            plat_str,
+            stream_key,
+            kind_str,
+            gen_str,
+            start_utc_ms,
+            end_utc_ms,
+            cov_str,
+            state_key,
+            subject_key,
+            payload_json,
+            reason,
+        ) in rows
+        {
+            let device_id = Uuid::parse_str(&dev_str)
+                .map_err(|e| IngestError::Storage(format!("invalid device UUID: {e}")))?;
+            let platform = Platform::from_db_str(&plat_str)
+                .ok_or_else(|| IngestError::Storage(format!("unknown platform: {plat_str}")))?;
+            let kind = StreamKind::from_db_str(&kind_str)
+                .ok_or_else(|| IngestError::Storage(format!("unknown stream kind: {kind_str}")))?;
+            let generation_id = Uuid::parse_str(&gen_str)
+                .map_err(|e| IngestError::Storage(format!("invalid generation UUID: {e}")))?;
+            let coverage = Coverage::from_db_str(&cov_str)
+                .ok_or_else(|| IngestError::Storage(format!("unknown coverage: {cov_str}")))?;
+            out.push(FusionIntervalRow {
+                interval_id,
+                device_id,
+                platform,
+                stream_key,
+                kind,
+                generation_id,
+                start_utc_ms,
+                end_utc_ms,
+                coverage,
+                state_key,
+                subject_key,
+                payload_json,
+                reason,
+            });
+        }
+        Ok(out)
+    }
 }
 
 pub fn timeline_on_conn(
@@ -1036,28 +1587,41 @@ fn apply_migrations(conn: &Connection, db_path: Option<&Path>) -> Result<(), Ing
     match user_version {
         0 => {
             conn.execute_batch(MIGRATION_001).map_err(map_sqlite_err)?;
+            conn.execute_batch(MIGRATION_002).map_err(map_sqlite_err)?;
             let post_ver: i32 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .map_err(map_sqlite_err)?;
             if post_ver != SCHEMA_VERSION {
                 return Err(IngestError::Storage(format!(
-                    "expected user_version {} after initial migration, got {}",
+                    "expected user_version {} after initial migrations, got {}",
+                    SCHEMA_VERSION, post_ver
+                )));
+            }
+            Ok(())
+        }
+        1 => {
+            if let Some(path) = db_path {
+                backup_before_migration(conn, path, 1)?;
+            }
+            conn.execute_batch(MIGRATION_002).map_err(map_sqlite_err)?;
+            let post_ver: i32 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .map_err(map_sqlite_err)?;
+            if post_ver != SCHEMA_VERSION {
+                return Err(IngestError::Storage(format!(
+                    "expected user_version {} after v1->v2 migration, got {}",
                     SCHEMA_VERSION, post_ver
                 )));
             }
             Ok(())
         }
         v if v == SCHEMA_VERSION => Ok(()),
-        v => {
-            let _ = db_path;
-            Err(IngestError::Storage(format!(
-                "unsupported database schema user_version {v} (supported: {SCHEMA_VERSION})"
-            )))
-        }
+        v => Err(IngestError::Storage(format!(
+            "unsupported database schema user_version {v} (supported: {SCHEMA_VERSION})"
+        ))),
     }
 }
 
-#[allow(dead_code)]
 fn backup_before_migration(
     conn: &Connection,
     db_path: &Path,

@@ -1,0 +1,9 @@
+{
+  "name": "com.lifeos.native_host",
+  "description": "LifeOS Native Messaging Host",
+  "path": "C:\\PATH\\TO\\lifeos-native-host.exe",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://REPLACE_WITH_EXTENSION_ID/"
+  ]
+}

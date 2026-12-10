@@ -3,18 +3,24 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use clap::{Parser, Subcommand, ValueEnum};
-use lifeos_contracts::{Request, Response, StreamKind};
+use lifeos_contracts::{
+    DailyPlanSpec, PlanOutcomeSpec, Request, Response, StreamKind, WallpaperTheme,
+};
 use lifeos_ipc::{IpcError, call_pipe};
 use lifeos_windows::current_user_sid_string;
+use uuid::Uuid;
 
 const TASK_NAME: &str = "LifeOS-Agent";
 const RUN_KEY_PATH: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "LifeOS";
 
 #[derive(Parser)]
-#[command(name = "lifeos", about = "LifeOS V0 control and timeline CLI")]
+#[command(
+    name = "lifeos",
+    about = "LifeOS V1 control, planning, and timeline CLI"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -68,6 +74,43 @@ enum Commands {
         #[command(subcommand)]
         action: AutostartAction,
     },
+    /// View evidence-aware daily snapshot
+    Snapshot {
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        date: Option<String>,
+        #[arg(long)]
+        show_score: bool,
+    },
+    /// Manage explicit daily plans
+    Plan {
+        #[command(subcommand)]
+        action: PlanAction,
+    },
+    /// Inspect classification rules
+    Rules {
+        #[command(subcommand)]
+        action: RulesAction,
+    },
+    /// Add a versioned category override
+    Override {
+        #[command(subcommand)]
+        action: OverrideAction,
+    },
+    /// Add a self-reported offline manual activity record
+    Manual {
+        #[command(subcommand)]
+        action: ManualAction,
+    },
+    /// Preview or manage opt-in smart desktop wallpaper
+    Wallpaper {
+        #[command(subcommand)]
+        action: WallpaperAction,
+    },
+    /// Install opt-in Chromium Native Messaging host manifest
+    NativeHost {
+        #[command(subcommand)]
+        action: NativeHostAction,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -76,6 +119,8 @@ enum CliStream {
     Presence,
     Session,
     Power,
+    Browser,
+    Lecture,
 }
 
 impl From<CliStream> for StreamKind {
@@ -85,6 +130,8 @@ impl From<CliStream> for StreamKind {
             CliStream::Presence => Self::Presence,
             CliStream::Session => Self::DesktopSession,
             CliStream::Power => Self::Power,
+            CliStream::Browser => Self::Browser,
+            CliStream::Lecture => Self::LecturePlayback,
         }
     }
 }
@@ -94,6 +141,151 @@ enum AutostartAction {
     Enable,
     Disable,
     Status,
+}
+
+#[derive(Subcommand)]
+enum PlanAction {
+    Set {
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        date: Option<String>,
+        #[arg(long, default_value = "Africa/Cairo")]
+        timezone: String,
+        #[arg(long, default_value_t = 0)]
+        target_minutes: i64,
+        #[arg(long = "window", value_name = "HH:MM-HH:MM")]
+        windows: Vec<String>,
+        #[arg(long = "break", value_name = "HH:MM-HH:MM")]
+        breaks: Vec<String>,
+        #[arg(long)]
+        rest: bool,
+        #[arg(long = "allow-category")]
+        allowed_categories: Vec<String>,
+        #[arg(long = "allow-project")]
+        allowed_projects: Vec<String>,
+        #[arg(long = "block-category")]
+        blocked_categories: Vec<String>,
+        #[arg(long = "task", value_name = "ID:WEIGHT[:ALIAS]")]
+        tasks: Vec<String>,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
+    Show {
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        date: Option<String>,
+    },
+    Finalize {
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        date: Option<String>,
+        #[arg(long)]
+        expected_revision: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum RulesAction {
+    Show,
+}
+
+#[derive(Subcommand)]
+enum OverrideAction {
+    Add {
+        #[arg(long, value_name = "ISO_LOCAL")]
+        from: String,
+        #[arg(long, value_name = "ISO_LOCAL")]
+        to: String,
+        #[arg(long)]
+        category: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        device_only: bool,
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ManualAction {
+    Add {
+        #[arg(long, value_name = "ISO_LOCAL")]
+        from: String,
+        #[arg(long, value_name = "ISO_LOCAL")]
+        to: String,
+        #[arg(long)]
+        category: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "aligned")]
+        alignment: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliTheme {
+    Midnight,
+    Paper,
+}
+
+impl From<CliTheme> for WallpaperTheme {
+    fn from(value: CliTheme) -> Self {
+        match value {
+            CliTheme::Midnight => Self::Midnight,
+            CliTheme::Paper => Self::Paper,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum WallpaperAction {
+    Status,
+    Preview {
+        path: PathBuf,
+        #[arg(long, value_enum, default_value_t = CliTheme::Midnight)]
+        theme: CliTheme,
+        #[arg(long)]
+        allow_aliases: bool,
+        #[arg(long)]
+        show_score: bool,
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        date: Option<String>,
+    },
+    Enable {
+        #[arg(long, value_enum, default_value_t = CliTheme::Midnight)]
+        theme: CliTheme,
+        #[arg(long)]
+        allow_aliases: bool,
+        #[arg(long)]
+        show_score: bool,
+    },
+    Disable,
+    Privacy {
+        #[arg(value_enum)]
+        mode: PrivacyMode,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PrivacyMode {
+    On,
+    Off,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum BrowserChoice {
+    Chrome,
+    Edge,
+}
+
+#[derive(Subcommand)]
+enum NativeHostAction {
+    InstallManifest {
+        #[arg(long, value_enum)]
+        browser: BrowserChoice,
+        #[arg(long)]
+        extension_id: String,
+    },
 }
 
 fn main() {
@@ -106,6 +298,7 @@ fn run(cli: Cli) -> i32 {
     match cli.command {
         Commands::Start => cmd_start(),
         Commands::Autostart { action } => cmd_autostart(action),
+        Commands::NativeHost { action } => cmd_native_host(action),
         other => {
             let sid = match current_user_sid_string() {
                 Ok(s) => s,
@@ -188,7 +381,240 @@ fn run(cli: Cli) -> i32 {
                         print_response,
                     )
                 }
-                Commands::Start | Commands::Autostart { .. } => unreachable!(),
+                Commands::Snapshot { date, show_score } => rpc(
+                    &sid,
+                    Request::Snapshot {
+                        local_date: date,
+                        include_score: show_score,
+                    },
+                    |resp| print_snapshot(resp, show_score),
+                ),
+                Commands::Plan { action } => match action {
+                    PlanAction::Show { date } => {
+                        let d = date.unwrap_or_else(today_date_str);
+                        rpc(&sid, Request::PlanGet { local_date: d }, print_response)
+                    }
+                    PlanAction::Finalize {
+                        date,
+                        expected_revision,
+                    } => {
+                        let d = date.unwrap_or_else(today_date_str);
+                        rpc(
+                            &sid,
+                            Request::PlanFinalize {
+                                local_date: d,
+                                expected_revision,
+                            },
+                            print_response,
+                        )
+                    }
+                    PlanAction::Set {
+                        date,
+                        timezone,
+                        target_minutes,
+                        windows,
+                        breaks,
+                        rest,
+                        allowed_categories,
+                        allowed_projects,
+                        blocked_categories,
+                        tasks,
+                        expected_revision,
+                    } => {
+                        let d = date.unwrap_or_else(today_date_str);
+                        let parsed_windows = match parse_hhmm_ranges(&d, &windows) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                return 1;
+                            }
+                        };
+                        let parsed_breaks = match parse_hhmm_ranges(&d, &breaks) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                return 1;
+                            }
+                        };
+                        let parsed_outcomes = match parse_tasks(&tasks) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                return 1;
+                            }
+                        };
+                        let mut weights = BTreeMap::new();
+                        if !rest {
+                            if parsed_outcomes.is_empty() && parsed_windows.is_empty() {
+                                weights.insert("outcomes".to_string(), 50.0);
+                                weights.insert("attainment".to_string(), 30.0);
+                                weights.insert("alignment".to_string(), 20.0);
+                            } else if parsed_outcomes.is_empty() {
+                                weights.insert("attainment".to_string(), 60.0);
+                                weights.insert("alignment".to_string(), 40.0);
+                            } else {
+                                weights.insert("outcomes".to_string(), 50.0);
+                                weights.insert("attainment".to_string(), 30.0);
+                                weights.insert("alignment".to_string(), 20.0);
+                            }
+                        }
+                        let spec = DailyPlanSpec {
+                            plan_id: Uuid::new_v4(),
+                            local_date: d.clone(),
+                            timezone,
+                            revision: expected_revision.unwrap_or(0) + 1,
+                            windows: parsed_windows,
+                            breaks: parsed_breaks,
+                            target_ms: target_minutes * 60_000,
+                            allowed_categories: if allowed_categories.is_empty() {
+                                vec!["study".to_string(), "development".to_string()]
+                            } else {
+                                allowed_categories
+                            },
+                            allowed_projects,
+                            blocked_categories,
+                            include_confirmed_self_report: false,
+                            rest_day: rest,
+                            finalized: false,
+                            outcomes: parsed_outcomes,
+                            weights,
+                            coverage_gate: 0.8,
+                            policy_version: "1".to_string(),
+                        };
+                        rpc(
+                            &sid,
+                            Request::PlanSet {
+                                local_date: d,
+                                expected_revision,
+                                plan: spec,
+                            },
+                            print_response,
+                        )
+                    }
+                },
+                Commands::Rules { action } => match action {
+                    RulesAction::Show => rpc(&sid, Request::RulesGet, print_response),
+                },
+                Commands::Override { action } => match action {
+                    OverrideAction::Add {
+                        from,
+                        to,
+                        category,
+                        project,
+                        device_only,
+                        note,
+                    } => {
+                        let (from_ms, to_ms) = match (parse_local_iso(&from), parse_local_iso(&to))
+                        {
+                            (Ok(a), Ok(b)) if b > a => (a, b),
+                            (Ok(_), Ok(_)) => {
+                                eprintln!("error: --to must be after --from");
+                                return 1;
+                            }
+                            (Err(e), _) | (_, Err(e)) => {
+                                eprintln!("error: {e}");
+                                return 1;
+                            }
+                        };
+                        rpc(
+                            &sid,
+                            Request::OverrideAdd {
+                                start_utc_ms: from_ms,
+                                end_utc_ms: to_ms,
+                                device_only,
+                                category,
+                                project,
+                                note,
+                            },
+                            print_response,
+                        )
+                    }
+                },
+                Commands::Manual { action } => match action {
+                    ManualAction::Add {
+                        from,
+                        to,
+                        category,
+                        project,
+                        alignment,
+                        note,
+                    } => {
+                        let (from_ms, to_ms) = match (parse_local_iso(&from), parse_local_iso(&to))
+                        {
+                            (Ok(a), Ok(b)) if b > a => (a, b),
+                            (Ok(_), Ok(_)) => {
+                                eprintln!("error: --to must be after --from");
+                                return 1;
+                            }
+                            (Err(e), _) | (_, Err(e)) => {
+                                eprintln!("error: {e}");
+                                return 1;
+                            }
+                        };
+                        rpc(
+                            &sid,
+                            Request::ManualAdd {
+                                start_utc_ms: from_ms,
+                                end_utc_ms: to_ms,
+                                category,
+                                project,
+                                alignment,
+                                confirmed: true,
+                                note,
+                            },
+                            print_response,
+                        )
+                    }
+                },
+                Commands::Wallpaper { action } => match action {
+                    WallpaperAction::Status => rpc(&sid, Request::WallpaperStatus, print_response),
+                    WallpaperAction::Preview {
+                        path,
+                        theme,
+                        allow_aliases,
+                        show_score,
+                        date,
+                    } => {
+                        let abs = make_absolute(&path);
+                        rpc(
+                            &sid,
+                            Request::WallpaperPreview {
+                                path: abs.to_string_lossy().into_owned(),
+                                theme: theme.into(),
+                                allow_aliases,
+                                show_score,
+                                local_date: date,
+                            },
+                            print_response,
+                        )
+                    }
+                    WallpaperAction::Enable {
+                        theme,
+                        allow_aliases,
+                        show_score,
+                    } => rpc(
+                        &sid,
+                        Request::WallpaperEnable {
+                            theme: theme.into(),
+                            allow_aliases,
+                            show_score,
+                        },
+                        print_response,
+                    ),
+                    WallpaperAction::Disable => {
+                        rpc(&sid, Request::WallpaperDisable, print_response)
+                    }
+                    WallpaperAction::Privacy { mode } => rpc(
+                        &sid,
+                        Request::WallpaperPrivacy {
+                            hidden: matches!(mode, PrivacyMode::On),
+                        },
+                        print_response,
+                    ),
+                },
+                Commands::Start | Commands::Autostart { .. } | Commands::NativeHost { .. } => {
+                    unreachable!()
+                }
             }
         }
     }
@@ -303,10 +729,96 @@ fn print_response(resp: Response) {
                 "exported {intervals_exported} intervals and {markers_exported} markers to {path}"
             );
         }
-        Response::Timeline(_) => {}
+        Response::Plan { plan: None } => println!("(no plan configured for date)"),
+        Response::Plan { plan: Some(p) } => {
+            println!(
+                "plan {} date={} tz={} rev={} finalized={} rest={} target_min={} windows={} breaks={} outcomes={}",
+                p.plan_id,
+                p.local_date,
+                p.timezone,
+                p.revision,
+                p.finalized,
+                p.rest_day,
+                p.target_ms / 60_000,
+                p.windows.len(),
+                p.breaks.len(),
+                p.outcomes.len()
+            );
+        }
+        Response::Rules {
+            revision,
+            rules_json,
+        } => {
+            println!("rules revision: {revision}");
+            println!("{rules_json}");
+        }
+        Response::WallpaperStatus(w) => {
+            println!(
+                "wallpaper enabled={} privacy_hidden={} theme={} allow_aliases={} show_score={}",
+                w.enabled,
+                w.privacy_hidden,
+                w.theme.as_str(),
+                w.allow_aliases,
+                w.show_score
+            );
+            for m in w.owned_monitors {
+                println!(
+                    "  monitor={} owned={} original={} last={}",
+                    m.monitor_id,
+                    m.owned,
+                    m.original_path,
+                    m.last_applied_path.as_deref().unwrap_or("-")
+                );
+            }
+        }
+        Response::WallpaperPreviewResult {
+            path,
+            width,
+            height,
+        } => {
+            println!("wallpaper preview rendered to {path} ({width}x{height})");
+        }
+        Response::Timeline(_) | Response::Snapshot(_) => {}
         Response::Error { code, message } => {
             eprintln!("error [{code}]: {message}");
         }
+    }
+}
+
+fn print_snapshot(resp: Response, show_score: bool) {
+    let Response::Snapshot(s) = resp else {
+        print_response(resp);
+        return;
+    };
+    println!(
+        "snapshot date={} zone={} seq={} status={} plan_rev={} rule_ver={} paused={}",
+        s.local_date,
+        s.zone,
+        s.snapshot_seq,
+        s.plan_status,
+        s.plan_revision,
+        s.rule_version,
+        s.privacy.paused
+    );
+    println!(
+        "  aligned_min={:?} target_min={:?} coverage={:?} outcomes={:?}/{:?}",
+        s.study.aligned_ms.map(|v| v / 60_000),
+        s.study.target_ms.map(|v| v / 60_000),
+        s.study.coverage,
+        s.outcomes.completed,
+        s.outcomes.planned
+    );
+    println!(
+        "  health: desktop={} browser={} student_tracker={} android={}",
+        s.health.desktop, s.health.browser, s.health.student_tracker, s.health.android
+    );
+    if show_score {
+        println!(
+            "  score: status={} value={:?} range=({:?}, {:?})",
+            s.score.status, s.score.value, s.score.lower, s.score.upper
+        );
+    } else {
+        println!("  score: hidden (pass --show-score to inspect)");
     }
 }
 
@@ -375,7 +887,7 @@ fn cmd_start() -> i32 {
         return 0;
     }
 
-    let agent_exe = match agent_exe_path() {
+    let agent_exe = match sibling_exe("lifeos-agent") {
         Ok(p) => p,
         Err(e) => {
             eprintln!("error: {e}");
@@ -418,20 +930,110 @@ fn cmd_start() -> i32 {
     1
 }
 
-fn agent_exe_path() -> Result<PathBuf, String> {
+fn sibling_exe(base: &str) -> Result<PathBuf, String> {
     let cur = std::env::current_exe().map_err(|e| e.to_string())?;
     let name = if cfg!(windows) {
-        "lifeos-agent.exe"
+        format!("{base}.exe")
     } else {
-        "lifeos-agent"
+        base.to_string()
     };
     Ok(cur.parent().ok_or("no exe parent")?.join(name))
+}
+
+fn cmd_native_host(action: NativeHostAction) -> i32 {
+    match action {
+        NativeHostAction::InstallManifest {
+            browser,
+            extension_id,
+        } => {
+            let host_exe = match sibling_exe("lifeos-native-host") {
+                Ok(p) if p.exists() => p,
+                Ok(p) => {
+                    eprintln!("missing native host binary at {}", p.display());
+                    return 1;
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            };
+            let base = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("LifeOS");
+            if let Err(e) = std::fs::create_dir_all(&base) {
+                eprintln!("failed creating {}: {e}", base.display());
+                return 1;
+            }
+            let bname = match browser {
+                BrowserChoice::Chrome => "chrome",
+                BrowserChoice::Edge => "edge",
+            };
+            let manifest_path = base.join(format!("com.lifeos.native_host.{bname}.json"));
+            let manifest = serde_json::json!({
+                "name": "com.lifeos.native_host",
+                "description": "LifeOS Native Messaging Host",
+                "path": host_exe.to_string_lossy(),
+                "type": "stdio",
+                "allowed_origins": [
+                    format!("chrome-extension://{}/", extension_id.trim())
+                ]
+            });
+            if let Err(e) = std::fs::write(
+                &manifest_path,
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            ) {
+                eprintln!("failed writing manifest: {e}");
+                return 1;
+            }
+            let reg_key = match browser {
+                BrowserChoice::Chrome => {
+                    r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.lifeos.native_host"
+                }
+                BrowserChoice::Edge => {
+                    r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.lifeos.native_host"
+                }
+            };
+            let reg = Command::new("reg")
+                .args([
+                    "add",
+                    reg_key,
+                    "/ve",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &manifest_path.to_string_lossy(),
+                    "/f",
+                ])
+                .output();
+            match reg {
+                Ok(out) if out.status.success() => {
+                    println!(
+                        "native messaging host manifest installed for {bname} at {}",
+                        manifest_path.display()
+                    );
+                    0
+                }
+                Ok(out) => {
+                    eprintln!(
+                        "registry registration failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    1
+                }
+                Err(e) => {
+                    eprintln!("registry registration error: {e}");
+                    1
+                }
+            }
+        }
+    }
 }
 
 fn cmd_autostart(action: AutostartAction) -> i32 {
     match action {
         AutostartAction::Enable => {
-            let agent = match agent_exe_path() {
+            let agent = match sibling_exe("lifeos-agent") {
                 Ok(p) if p.exists() => p,
                 Ok(p) => {
                     eprintln!("missing agent executable at {}", p.display());
@@ -590,6 +1192,59 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+fn today_date_str() -> String {
+    Local::now().date_naive().format("%Y-%m-%d").to_string()
+}
+
+fn parse_hhmm_ranges(date_str: &str, specs: &[String]) -> Result<Vec<(i64, i64)>, String> {
+    let d = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+        .map_err(|e| format!("invalid date '{date_str}': {e}"))?;
+    let mut out = Vec::with_capacity(specs.len());
+    for raw in specs {
+        let Some((a, b)) = raw.split_once('-') else {
+            return Err(format!("invalid window '{raw}' (expected HH:MM-HH:MM)"));
+        };
+        let t1 = NaiveTime::parse_from_str(a.trim(), "%H:%M")
+            .map_err(|e| format!("invalid time '{a}': {e}"))?;
+        let t2 = NaiveTime::parse_from_str(b.trim(), "%H:%M")
+            .map_err(|e| format!("invalid time '{b}': {e}"))?;
+        let ms1 = local_naive_to_utc_ms(d.and_time(t1))?;
+        let ms2 = local_naive_to_utc_ms(d.and_time(t2))?;
+        if ms2 <= ms1 {
+            return Err(format!("range '{raw}' end must be after start"));
+        }
+        out.push((ms1, ms2));
+    }
+    Ok(out)
+}
+
+fn parse_tasks(specs: &[String]) -> Result<Vec<PlanOutcomeSpec>, String> {
+    let mut out = Vec::with_capacity(specs.len());
+    for raw in specs {
+        let parts: Vec<&str> = raw.split(':').collect();
+        if parts.len() < 2 || parts.len() > 3 {
+            return Err(format!(
+                "invalid --task '{raw}' (expected ID:WEIGHT[:ALIAS])"
+            ));
+        }
+        let weight: f64 = parts[1]
+            .parse()
+            .map_err(|e| format!("invalid weight in '{raw}': {e}"))?;
+        let alias = parts.get(2).map(|s| (*s).to_string());
+        out.push(PlanOutcomeSpec {
+            task_id: parts[0].to_string(),
+            source_app: "manual".to_string(),
+            weight,
+            progress: Some(0.0),
+            public_alias: alias.clone(),
+            alias_approved: alias.is_some(),
+            status_text: "todo".to_string(),
+            source_revision: 1,
+        });
+    }
+    Ok(out)
 }
 
 fn resolve_range(

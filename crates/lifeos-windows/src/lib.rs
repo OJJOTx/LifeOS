@@ -53,16 +53,23 @@ pub enum NativeEvent {
     PowerSuspend { mono_ms: i64 },
     PowerResume { mono_ms: i64 },
     PowerSupplyChanged { supply: PowerSupply, mono_ms: i64 },
+    TrayPause15m,
+    TrayResume,
+    TrayTogglePrivacy,
+    TrayQuit,
     EndSession { done: Arc<(Mutex<bool>, Condvar)> },
 }
 
 #[cfg(windows)]
 mod imp {
+    use std::cell::RefCell;
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::Path;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+
+    use lifeos_desktop::tray::{TrayAction, TrayIcon};
 
     use windows_sys::Win32::Foundation::{
         BOOL, CloseHandle, ERROR_ALREADY_EXISTS, FALSE, FILETIME, GetLastError, HANDLE, HINSTANCE,
@@ -112,6 +119,9 @@ mod imp {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     static HOOK_DROPS: AtomicU64 = AtomicU64::new(0);
     static MESSAGE_HWND: AtomicIsize = AtomicIsize::new(0);
+    thread_local! {
+        static TRAY_ICON: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+    }
 
     fn mono_ms() -> i64 {
         EPOCH.get_or_init(Instant::now).elapsed().as_millis() as i64
@@ -619,11 +629,30 @@ mod imp {
                 0
             }
             WM_DESTROY => {
+                TRAY_ICON.with(|cell| {
+                    let _ = cell.borrow_mut().take();
+                });
                 // SAFETY: PostQuitMessage exits GetMessageW on this thread.
                 unsafe { PostQuitMessage(0) };
                 0
             }
-            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            _ => {
+                let tray_action = TRAY_ICON.with(|cell| {
+                    cell.borrow_mut()
+                        .as_mut()
+                        .and_then(|tray| tray.handle_message(msg, wparam, lparam))
+                });
+                if let Some(action) = tray_action {
+                    match action {
+                        TrayAction::Pause15m => emit_event(NativeEvent::TrayPause15m),
+                        TrayAction::Resume => emit_event(NativeEvent::TrayResume),
+                        TrayAction::TogglePrivacy => emit_event(NativeEvent::TrayTogglePrivacy),
+                        TrayAction::Quit => emit_event(NativeEvent::TrayQuit),
+                    }
+                    return 0;
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
         }
     }
 
@@ -692,6 +721,9 @@ mod imp {
             });
         }
         MESSAGE_HWND.store(hwnd as isize, Ordering::SeqCst);
+        TRAY_ICON.with(|cell| {
+            *cell.borrow_mut() = Some(TrayIcon::add(hwnd));
+        });
 
         // SAFETY: hwnd is a valid top-level window on the current thread.
         let wts_ok = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) };
@@ -750,6 +782,9 @@ mod imp {
         }
 
         // SAFETY: Clean up hook, timers, and WTS registration before thread exit.
+        TRAY_ICON.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
         unsafe {
             if !hook.is_null() {
                 UnhookWinEvent(hook);

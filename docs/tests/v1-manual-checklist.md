@@ -1,0 +1,12 @@
+# LifeOS V1 — Windows Manual Verification Checklist (M3–M5)
+
+Run these interactive checks on your Windows machine after building V1 (`target\release\lifeos.exe`, `lifeos-agent.exe`, `lifeos-native-host.exe`).
+
+| # | Area | Procedure | Expected Result | CLI / Check |
+|---|---|---|---|---|
+| 1 | Chrome / Edge Extension | Open `chrome://extensions` or `edge://extensions`, enable Developer Mode, click **Load unpacked** -> `d:\apps\LifeOS\integrations\browser`, copy Extension ID, and run `lifeos native-host install-manifest --browser <chrome|edge> --extension-id <ID>`. | Extension connects via `lifeos-native-host.exe` and records active tab domains/routes when browser is focused. | `lifeos timeline --stream browser` |
+| 2 | Browser Privacy & Incognito | Open an InPrivate/Incognito window and visit any page, then switch back to normal window. | Incognito window produces `redacted` (`privacy`) intervals with zero domain/URL; normal sites store only normalized domain/approved route (no query/token). | `lifeos timeline --stream browser` |
+| 3 | MV3 Service Worker Restart | In `chrome://serviceworker-internals`, stop the extension worker, switch tabs, wait 60s (`chrome.alarms`). | Worker wakes cleanly on tab switch or alarm and flushes any spooled observations without duplicates. | `lifeos timeline --stream browser` |
+| 4 | Native System Tray & Explorer Restart | Right-click the LifeOS tray icon in the Windows notification area; test **Pause 15 minutes**, **Resume capture**, **Toggle wallpaper privacy**. Optionally restart `explorer.exe` in Task Manager. | Menu triggers actions cleanly without stealing focus; tray icon re-registers automatically after `TaskbarCreated`. | `lifeos status` and `lifeos wallpaper status` |
+| 5 | Opt-In Smart Wallpaper Ownership | Note your current wallpaper, run `lifeos wallpaper enable --theme midnight`, wait 10s, then manually change your wallpaper via Windows Personalization, then run `lifeos wallpaper disable`. | `enable` applies rendered PNG to owned monitor; manual Windows change causes LifeOS to relinquish ownership and **not** overwrite your manual choice on `disable`. (If not manually changed, `disable` restores your original wallpaper.) | `lifeos wallpaper status` |
+| 6 | Multi-Monitor / Mixed DPI / Fullscreen | If using multiple monitors or fullscreen media/games, inspect `wallpaper preview` and check fullscreen suppression. | Layout scales safely (`wide`/`compact`/`minimal`), reserves 25% icon zone, and skips normal refreshes while fullscreen active. | `lifeos wallpaper preview <path.png>` |

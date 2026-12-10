@@ -17,9 +17,9 @@ jobs:
       - name: Format check
         run: cargo fmt --all --check
       - name: Clippy portable crates
-        run: cargo clippy -p lifeos-contracts -p lifeos-storage -p lifeos-core --all-targets -- -D warnings
+        run: cargo clippy -p lifeos-contracts -p lifeos-storage -p lifeos-core -p lifeos-desktop --all-targets -- -D warnings
       - name: Test portable crates
-        run: cargo test -p lifeos-contracts -p lifeos-storage -p lifeos-core
+        run: cargo test -p lifeos-contracts -p lifeos-storage -p lifeos-core -p lifeos-desktop
 
   windows-msvc:
     name: Windows MSVC build & test
@@ -42,10 +42,11 @@ jobs:
       - name: Upload release binaries
         uses: actions/upload-artifact@v4
         with:
-          name: lifeos-v0-windows-msvc
+          name: lifeos-windows-msvc
           path: |
             target/x86_64-pc-windows-msvc/release/lifeos-agent.exe
             target/x86_64-pc-windows-msvc/release/lifeos.exe
+            target/x86_64-pc-windows-msvc/release/lifeos-native-host.exe
       - name: Install cargo-audit and cargo-deny
         run: cargo install --locked cargo-audit cargo-deny
       - name: Security audit

@@ -8,6 +8,7 @@ license.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+lifeos-desktop = { path = "../lifeos-desktop" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

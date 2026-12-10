@@ -290,7 +290,16 @@ mod win_pipe {
                                 if let Ok(req_env) = read_frame::<_, Request>(&mut stream) {
                                     let resp_body = handler_c(&req_env.body);
                                     let resp_env = Envelope::new(req_env.id, resp_body);
-                                    let _ = write_frame(&mut stream, &resp_env);
+                                    if let Err(err) = write_frame(&mut stream, &resp_env) {
+                                        let fallback = Envelope::new(
+                                            req_env.id,
+                                            Response::Error {
+                                                code: "IPC_ENCODE_ERROR".to_string(),
+                                                message: err.to_string(),
+                                            },
+                                        );
+                                        let _ = write_frame(&mut stream, &fallback);
+                                    }
                                 }
                             });
                     }

@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "LifeOS Browser Context Companion",
+  "version": "0.1.0",
+  "description": "Privacy-minimized active-tab context companion for LifeOS (selected tab in focused window only; no browsing history).",
+  "permissions": [
+    "tabs",
+    "alarms",
+    "nativeMessaging"
+  ],
+  "background": {
+    "service_worker": "dist/background.js",
+    "type": "module"
+  }
+}

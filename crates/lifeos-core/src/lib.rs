@@ -7,6 +7,10 @@ use lifeos_contracts::{
 use lifeos_storage::Storage;
 use uuid::Uuid;
 
+pub mod analytics;
+pub mod bus;
+pub mod context;
+
 pub const CLOCK_JUMP_THRESHOLD_MS: i64 = 2_000;
 
 pub trait Clock: Send + Sync {

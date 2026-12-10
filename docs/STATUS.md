@@ -1,7 +1,7 @@
 # LifeOS Implementation Status
 
 **Last updated:** 2026-12-10  
-**Scope completed:** V0 first iteration (`M0`–`M2` software vertical slice; physical manual checklist `M2-08`/`M2-09` open).  
+**Scope completed:** V0 (`M0`–`M2` vertical slice) + V1 (`M3`–`M5` study operating layer: classifier, analytics, snapshots, Chromium native host, tray & pure-Rust PNG wallpaper; interactive manual checks in `docs/tests/windows-manual-checklist.md` & `docs/tests/v1-manual-checklist.md` open; `M5-06` dashboard deferred per ADR-0022).  
 Only tasks proven by automated tests or direct native verification are marked `Done`.
 
 ## M0 — Bootstrap, contracts and baseline
@@ -42,43 +42,43 @@ Only tasks proven by automated tests or direct native verification are marked `D
 | M2-08 | P0 | Not started | Open — requires owner execution of `docs/tests/windows-manual-checklist.md` (lock/sleep/RDP/UWP/elevated/clock jump/ActivityWatch comparison). |
 | M2-09 | P0 | Not started | Open — V0 release gate pending `M2-08` physical tests and 24h soak. |
 
-## M3 — Browser & Student Tracker context (Not started — deferred to V1)
+## M3 — Browser & Student Tracker context
 
-| ID | Priority | Status | Deliverable |
+| ID | Priority | Status | Evidence / Notes |
 |---|---|---|---|
-| M3-01 | P0 | Not started | Versioned deterministic classifier and taxonomy |
-| M3-02 | P0 | Not started | Build TypeScript Chromium extension and Rust Native Messaging bridge |
-| M3-03 | P0 | Not started | Browser decoder v2 and privacy sanitizer |
-| M3-04 | P0 | Not started | Temporal OS-browser correlation and unknown fallback |
-| M3-05 | P1 | Not started | Optional approved-host media evidence |
-| M3-06 | P0 | Not started | Student Tracker narrow Electron integration |
-| M3-07 | P0 | Not started | Playback/lecture/task semantics |
-| M3-08 | P0 | Not started | Canonical evidence fusion and corrections |
-| M3-09 | P0 | Not started | Native browser/app conformance gate |
+| M3-01 | P0 | Done | `lifeos-core::context`: starter `RuleConfig`, deterministic taxonomy & matching, `storage::{get_latest_rules, save_rules}`, Phase 5 parity tests, `lifeos rules show`. |
+| M3-02 | P0 | Done | `integrations/browser/` TypeScript MV3 extension compiled cleanly (`tsc`) + `apps/lifeos-native-host` Rust stdio host (3 unit tests, native stdio smoke, `lifeos native-host install-manifest`). |
+| M3-03 | P0 | Done | `sanitize_browser` in `lifeos-core::context` & `integrations/browser/src/sanitizer.ts`; strips credentials/query secrets, redacts incognito & excluded domains (verified in Phase 5 checks 01–15 & native smoke). |
+| M3-04 | P0 | Done | `lifeos-core::context::{align, fuse}` temporal OS-browser correlation & unknown fallback verified in Phase 5 parity checks 31–42. |
+| M3-05 | P1 | Done | Approved-host media/playback evidence rules (`youtube_videos`, `github_repos`, `chatgpt_contexts`) verified in Phase 5 checks 16–30 & native smoke. |
+| M3-06 | P0 | Partial | `integrations/student-tracker/` TypeScript/Electron IPC contract & adapter created + `IngestLecture` wired in `lifeos-agent`; external `Student-tracker-V3` repo left untouched. |
+| M3-07 | P0 | Done | `windows.lecture_playback` stream + `analytics::lecture_progress` playback/lecture/task semantics verified in Phase 6 parity checks. |
+| M3-08 | P0 | Done | Canonical fusion + versioned `OverrideAdd` & offline `ManualAdd` stored in SQLite (`lifeos override add`, `lifeos manual add`) and covered by Phase 5 & 6 tests. |
+| M3-09 | P0 | Partial | Automated Phase 5 parity (42 checks) & `lifeos-native-host.exe` stdio smoke passed; live Chromium extension install/testing open in `docs/tests/v1-manual-checklist.md`. |
 
-## M4 — Daily plans, analytics and snapshots (Not started — deferred to V1)
+## M4 — Daily plans, analytics and snapshots
 
-| ID | Priority | Status | Deliverable |
+| ID | Priority | Status | Evidence / Notes |
 |---|---|---|---|
-| M4-01 | P0 | Not started | Daily plan schema and expected-revision edits |
-| M4-02 | P0 | Not started | Outcome state and lecture metrics |
-| M4-03 | P0 | Not started | Evidence-aware analytics and study summaries |
-| M4-04 | P1 | Not started | Optional versioned Plan Execution Score |
-| M4-05 | P0 | Not started | Typed bus, latest snapshot and subscriptions |
-| M4-06 | P0 | Not started | Daily snapshot and bounded query contract |
-| M4-07 | P0 | Not started | Analytics acceptance and owner calibration |
+| M4-01 | P0 | Done | Migration `002_v1_plans_and_rules.sql` (`daily_plans`, `plan_outcomes`, `pre_v1.bak` auto-backup) + `expected_revision` optimistic concurrency verified in `phase04_parity` & native smoke `plan set/show/finalize`. |
+| M4-02 | P0 | Done | `analytics::{outcomes_summary, lecture_progress}` verified in Phase 6 parity tests. |
+| M4-03 | P0 | Done | `analytics::{day_bounds, scope_cells, metrics, validate_plan, bouts, unplanned_day, weekly}` DST & evidence-aware study summaries verified in Phase 6 parity tests. |
+| M4-04 | P1 | Done | `analytics::evaluate` versioned Plan Execution Score (range/finalized/coverage gating) verified in Phase 6 tests & `lifeos snapshot --show-score`. |
+| M4-05 | P0 | Done | `lifeos-core::bus::EventBus` bounded 64-item queue + lagging-subscriber snapshot resync unit test, wired into `lifeos-agent`. |
+| M4-06 | P0 | Done | `DailySnapshot` contract & `Request::Snapshot` verified end-to-end via `lifeos snapshot --date 2026-12-10 --show-score`. |
+| M4-07 | P0 | Partial | All 41 Phase 6 parity checks & live snapshot smoke pass; owner multi-day score calibration open in `docs/tests/v1-manual-checklist.md`. |
 
-## M5 — Desktop experience (Not started — deferred to V1)
+## M5 — Desktop experience
 
-| ID | Priority | Status | Deliverable |
+| ID | Priority | Status | Evidence / Notes |
 |---|---|---|---|
-| M5-01 | P0 | Not started | Native tray and explicit controls |
-| M5-02 | P0 | Not started | Public-safe wallpaper projection and opt-in preview |
-| M5-03 | P0 | Not started | Implement native still-image renderer and layout |
-| M5-04 | P0 | Not started | Wallpaper apply ownership/recovery journal |
-| M5-05 | P0 | Not started | Render scheduling and privacy barrier |
-| M5-06 | P1 | Not started | Separate on-demand dashboard MVP |
-| M5-07 | P0 | Not started | V1 desktop gate |
+| M5-01 | P0 | Partial | `Shell_NotifyIconW` `TrayIcon` + Pause 15m / Resume / Privacy / Quit events integrated in `lifeos-windows` & `lifeos-agent`; physical tray interaction open in `docs/tests/v1-manual-checklist.md`. |
+| M5-02 | P0 | Done | `lifeos-desktop::model::{project, safe_alias}` with bidi char filtering verified in Phase 9 checks 01–22 & `lifeos wallpaper preview`. |
+| M5-03 | P0 | Done | Pure-Rust `png` + `ab_glyph` renderer & atomic PNG output in `lifeos-desktop::render` (ADR-0022), verified in Phase 9 checks 43–66 & `1920x1080` PNG smoke. |
+| M5-04 | P0 | Partial | `WallpaperOwnership` journal + `wallpaper_ownership` table + `IDesktopWallpaper` COM vtable adapter tested in Phase 9 checks; physical desktop apply/restore open in `docs/tests/v1-manual-checklist.md`. |
+| M5-05 | P0 | Done | `SnapshotController`, `RefreshGate` debouncing, fullscreen suppression & privacy barrier verified in Phase 9 checks 23–42. |
+| M5-06 | P1 | Deferred | Separate Tauri/WebView2 dashboard deferred per `docs/adr/0022-v1-dashboard-deferred-and-pure-rust-renderer.md`; tray/wallpaper/CLI deliver V1 core controls. |
+| M5-07 | P0 | Partial | 66 Phase 9 parity checks, release build & `docs/measurements/v1-smoke.md` passed; interactive desktop checklist open in `docs/tests/v1-manual-checklist.md`. |
 
 ## M6 — Secure Android history, read-only (Not started — deferred to V2)
 

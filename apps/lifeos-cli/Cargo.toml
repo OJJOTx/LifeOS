@@ -14,6 +14,8 @@ clap.workspace = true
 lifeos-contracts = { path = "../../crates/lifeos-contracts" }
 lifeos-ipc = { path = "../../crates/lifeos-ipc" }
 lifeos-windows = { path = "../../crates/lifeos-windows" }
+serde_json.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true
