@@ -292,7 +292,16 @@ fn ensure_automation_schema(conn: &Connection) -> Result<()> {
             expires INTEGER NOT NULL,
             status TEXT NOT NULL,
             attempts INTEGER NOT NULL DEFAULT 0,
-            next_attempt INTEGER NOT NULL
+            next_attempt INTEGER NOT NULL,
+            target TEXT NOT NULL DEFAULT 'phone',
+            target_peer_id TEXT
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS focus_poll_nonces (
+            nonce TEXT PRIMARY KEY NOT NULL,
+            peer_id TEXT NOT NULL,
+            command_id TEXT,
+            issued_utc_ms INTEGER NOT NULL,
+            expires_utc_ms INTEGER NOT NULL
         ) STRICT;",
     )
     .map_err(|e| Rejected::new(e.to_string()))
@@ -361,6 +370,11 @@ fn enqueue_tx(
             .ok_or_else(|| Rejected::new("missing focus_until"))?;
         lifetime = lifetime.min(until - now);
     }
+    let target = if action == "notification.show" {
+        "local_tray"
+    } else {
+        "phone"
+    };
     let key = ident(&[
         json!("policy-v1"),
         json!(s.policy_generation),
@@ -372,8 +386,8 @@ fn enqueue_tx(
     ])?;
     conn.execute(
         "INSERT OR IGNORE INTO automation_outbox
-         (id, event_id, action, session_id, revision, generation, expires, status, attempts, next_attempt)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, ?8)",
+         (id, event_id, action, session_id, revision, generation, expires, status, attempts, next_attempt, target)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, ?8, ?9)",
         params![
             key,
             ev,
@@ -382,7 +396,8 @@ fn enqueue_tx(
             s.focus_revision,
             s.policy_generation,
             now + lifetime,
-            now
+            now,
+            target
         ],
     )
     .map_err(|e| Rejected::new(e.to_string()))?;
@@ -733,22 +748,51 @@ pub fn renew_on(conn: &mut Connection, now: i64, nonce: &str) -> Result<Option<S
 }
 
 pub fn pending_on(conn: &mut Connection, now: i64) -> Result<Option<OutboxCommand>> {
+    pending_filtered_on(conn, None, now)
+}
+
+/// Target-partitioned outbox dequeue: filters by `target` (`"local_tray"` vs `"phone"`)
+/// **before** selecting or mutating any row so local notifications and remote phone polls
+/// can never steal or consume each other's commands.
+pub fn pending_for_target_on(
+    conn: &mut Connection,
+    target: &str,
+    now: i64,
+) -> Result<Option<OutboxCommand>> {
+    pending_filtered_on(conn, Some(target), now)
+}
+
+fn pending_filtered_on(
+    conn: &mut Connection,
+    target_filter: Option<&str>,
+    now: i64,
+) -> Result<Option<OutboxCommand>> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| Rejected::new(e.to_string()))?;
-    tick_tx(&tx, now)?;
+    let res = pending_filtered_tx(&tx, target_filter, now)?;
+    tx.commit().map_err(|e| Rejected::new(e.to_string()))?;
+    Ok(res)
+}
 
-    let mut stmt = tx
-        .prepare(
-            "SELECT id, event_id, action, session_id, revision, generation,
-                    expires, status, attempts, next_attempt
-             FROM automation_outbox
-             WHERE status IN ('pending', 'inflight')
-             ORDER BY CASE action WHEN 'focus.release' THEN 0 ELSE 1 END, rowid",
-        )
-        .map_err(|e| Rejected::new(e.to_string()))?;
-    let rows = stmt
-        .query_map([], |r| {
+fn pending_filtered_tx(
+    tx: &Connection,
+    target_filter: Option<&str>,
+    now: i64,
+) -> Result<Option<OutboxCommand>> {
+    tick_tx(tx, now)?;
+
+    let rows: Vec<OutboxRow> = if let Some(target) = target_filter {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, event_id, action, session_id, revision, generation,
+                        expires, status, attempts, next_attempt
+                 FROM automation_outbox
+                 WHERE status IN ('pending', 'inflight') AND target = ?1
+                 ORDER BY CASE action WHEN 'focus.release' THEN 0 ELSE 1 END, rowid",
+            )
+            .map_err(|e| Rejected::new(e.to_string()))?;
+        stmt.query_map(params![target], |r| {
             Ok(OutboxRow {
                 id: r.get(0)?,
                 event_id: r.get(1)?,
@@ -764,11 +808,38 @@ pub fn pending_on(conn: &mut Connection, now: i64) -> Result<Option<OutboxComman
         })
         .map_err(|e| Rejected::new(e.to_string()))?
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|e| Rejected::new(e.to_string()))?;
-    drop(stmt);
+        .map_err(|e| Rejected::new(e.to_string()))?
+    } else {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, event_id, action, session_id, revision, generation,
+                        expires, status, attempts, next_attempt
+                 FROM automation_outbox
+                 WHERE status IN ('pending', 'inflight')
+                 ORDER BY CASE action WHEN 'focus.release' THEN 0 ELSE 1 END, rowid",
+            )
+            .map_err(|e| Rejected::new(e.to_string()))?;
+        stmt.query_map([], |r| {
+            Ok(OutboxRow {
+                id: r.get(0)?,
+                event_id: r.get(1)?,
+                action: r.get(2)?,
+                session_id: r.get(3)?,
+                revision: r.get(4)?,
+                generation: r.get(5)?,
+                expires: r.get(6)?,
+                status: r.get(7)?,
+                attempts: r.get(8)?,
+                next_attempt: r.get(9)?,
+            })
+        })
+        .map_err(|e| Rejected::new(e.to_string()))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| Rejected::new(e.to_string()))?
+    };
 
     for r in rows {
-        let s = state_on(&tx)?;
+        let s = state_on(tx)?;
         if now >= r.expires {
             tx.execute(
                 "UPDATE automation_outbox SET status = 'expired' WHERE id = ?1",
@@ -812,7 +883,7 @@ pub fn pending_on(conn: &mut Connection, now: i64) -> Result<Option<OutboxComman
             params![now + backoff, r.id],
         )
         .map_err(|e| Rejected::new(e.to_string()))?;
-        let lease_seconds = LEASE_TTL_SECS.min(r.expires - now);
+        let lease_seconds = LEASE_TTL_SECS.min(r.expires - now).max(0);
         let cmd = OutboxCommand {
             id: r.id,
             event_id: r.event_id,
@@ -826,12 +897,183 @@ pub fn pending_on(conn: &mut Connection, now: i64) -> Result<Option<OutboxComman
             next_attempt: r.next_attempt,
             lease_seconds,
         };
-        tx.commit().map_err(|e| Rejected::new(e.to_string()))?;
         return Ok(Some(cmd));
     }
 
-    tx.commit().map_err(|e| Rejected::new(e.to_string()))?;
     Ok(None)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundFocusCommand {
+    pub id: String,
+    pub event_id: String,
+    pub action: String,
+    pub session_id: String,
+    pub peer_id: String,
+    pub grant_epoch: String,
+    pub grant_revision: i64,
+    pub focus_revision: i64,
+    pub policy_generation: i64,
+    pub nonce: String,
+    pub lease_seconds: i64,
+    pub remaining_session_seconds: i64,
+    pub expires: i64,
+}
+
+fn valid_poll_nonce(nonce: &str) -> bool {
+    (16..=128).contains(&nonce.len())
+        && nonce
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+/// Production `/v1/focus/poll` handler core:
+/// - Rejects missing/invalid/replayed single-use nonces via persistent `focus_poll_nonces`.
+/// - Enforces `focus_control_feature_enabled` (OFF by default).
+/// - Pulls ONLY `target = 'phone'` commands (never steals local tray notifications).
+/// - Issues a fresh renewal command with a new ID when an active session continues past previous lease.
+/// - Binds command to `(peer_id, grant_epoch, grant_revision, nonce, session_id, focus_revision, lease_seconds <= 120)`.
+pub fn poll_focus_command_on(
+    conn: &mut Connection,
+    peer_id: &str,
+    grant_epoch: &str,
+    grant_revision: i64,
+    nonce: &str,
+    now_utc_ms: i64,
+) -> Result<Option<BoundFocusCommand>> {
+    if !valid_poll_nonce(nonce) {
+        return Err(Rejected::new("invalid poll nonce"));
+    }
+    let now_sec = now_utc_ms / 1000;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| Rejected::new(e.to_string()))?;
+
+    // Prune expired poll nonces (> 5 minutes old)
+    tx.execute(
+        "DELETE FROM focus_poll_nonces WHERE expires_utc_ms < ?1",
+        params![now_utc_ms],
+    )
+    .map_err(|e| Rejected::new(e.to_string()))?;
+
+    // Reject replayed nonce
+    let seen: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM focus_poll_nonces WHERE nonce = ?1",
+            params![nonce],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| Rejected::new(e.to_string()))?;
+    if seen.is_some() {
+        return Err(Rejected::new("nonce replayed"));
+    }
+
+    tx.execute(
+        "INSERT INTO focus_poll_nonces (nonce, peer_id, command_id, issued_utc_ms, expires_utc_ms)
+         VALUES (?1, ?2, NULL, ?3, ?4)",
+        params![
+            nonce,
+            peer_id,
+            now_utc_ms.max(0),
+            now_utc_ms.max(0) + 300_000
+        ],
+    )
+    .map_err(|e| Rejected::new(e.to_string()))?;
+
+    tick_tx(&tx, now_sec)?;
+    let s = state_on(&tx)?;
+    if !s.focus_control_feature_enabled {
+        tx.commit().map_err(|e| Rejected::new(e.to_string()))?;
+        return Ok(None);
+    }
+
+    let mut cmd_opt = pending_filtered_tx(&tx, Some("phone"), now_sec)?;
+
+    // Automatic lease renewal with fresh command ID while active authorized session continues
+    if cmd_opt.is_none()
+        && s.consent
+        && !s.halted
+        && let (Some(sess), Some(until)) = (s.focus_session.as_deref(), s.focus_until)
+        && until > now_sec
+    {
+        let _ = enqueue_tx(
+            &tx,
+            &format!("renew:{nonce}"),
+            "focus.apply",
+            sess,
+            now_sec,
+            LEASE_TTL_SECS,
+        )?;
+        cmd_opt = pending_filtered_tx(&tx, Some("phone"), now_sec)?;
+    }
+
+    let Some(cmd) = cmd_opt else {
+        tx.commit().map_err(|e| Rejected::new(e.to_string()))?;
+        return Ok(None);
+    };
+
+    tx.execute(
+        "UPDATE focus_poll_nonces SET command_id = ?1 WHERE nonce = ?2",
+        params![cmd.id, nonce],
+    )
+    .map_err(|e| Rejected::new(e.to_string()))?;
+
+    let remaining_session = s.focus_until.map(|u| (u - now_sec).max(0)).unwrap_or(0);
+    let lease_seconds = if cmd.action == "focus.release" {
+        0
+    } else {
+        cmd.lease_seconds
+            .min(LEASE_TTL_SECS)
+            .min(remaining_session)
+            .max(0)
+    };
+
+    tx.commit().map_err(|e| Rejected::new(e.to_string()))?;
+    Ok(Some(BoundFocusCommand {
+        id: cmd.id,
+        event_id: cmd.event_id,
+        action: cmd.action,
+        session_id: cmd.session_id,
+        peer_id: peer_id.to_string(),
+        grant_epoch: grant_epoch.to_string(),
+        grant_revision,
+        focus_revision: cmd.revision,
+        policy_generation: cmd.generation,
+        nonce: nonce.to_string(),
+        lease_seconds,
+        remaining_session_seconds: remaining_session,
+        expires: cmd.expires,
+    }))
+}
+
+/// Production `/v1/focus/ack` handler core verifying `(peer_id, command_id, nonce)` binding.
+pub fn ack_focus_command_on(
+    conn: &mut Connection,
+    peer_id: &str,
+    command_id: &str,
+    nonce: &str,
+    result: &str,
+    now_utc_ms: i64,
+) -> Result<()> {
+    if !valid_poll_nonce(nonce) {
+        return Err(Rejected::new("invalid ack nonce"));
+    }
+    let bound: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT peer_id, command_id FROM focus_poll_nonces WHERE nonce = ?1",
+            params![nonce],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| Rejected::new(e.to_string()))?;
+    let Some((bound_peer, bound_cmd)) = bound else {
+        return Err(Rejected::new("unknown ack nonce"));
+    };
+    if bound_peer != peer_id || bound_cmd.as_deref() != Some(command_id) {
+        return Err(Rejected::new("ack peer/command/nonce mismatch"));
+    }
+    ack_on(conn, command_id, result, now_utc_ms / 1000)
 }
 
 pub fn ack_on(conn: &mut Connection, key: &str, result: &str, now: i64) -> Result<()> {

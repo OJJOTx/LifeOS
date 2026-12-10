@@ -897,7 +897,6 @@ fn handle_sync_http(
         return HttpResponse::denied("DENIED");
     };
     let now = v2.clock.now_utc_ms();
-    let now_sec = now / 1000;
 
     match (method, path) {
         ("GET", "/v1/health") => {
@@ -953,8 +952,12 @@ fn handle_sync_http(
             if !peer_auth.has_scope("focus:receive") {
                 return HttpResponse::denied("DENIED");
             }
-            let req_val = serde_json::from_slice::<serde_json::Value>(body)
-                .unwrap_or_else(|_| serde_json::json!({}));
+            let Ok(req_val) = serde_json::from_slice::<serde_json::Value>(body) else {
+                return HttpResponse::bad_request("invalid json");
+            };
+            let Some(nonce) = req_val.get("nonce").and_then(serde_json::Value::as_str) else {
+                return HttpResponse::bad_request("missing single-use poll nonce");
+            };
             let phone_actual = req_val
                 .get("phone_actual")
                 .and_then(serde_json::Value::as_str)
@@ -966,31 +969,29 @@ fn handle_sync_http(
                 true,
                 now,
             );
+            let Ok(grant) = protocol::grant_on(v2.storage.connection(), &peer_auth.peer_id) else {
+                return HttpResponse::denied("DENIED");
+            };
             let feat_enabled = automation::state_on(v2.storage.connection())
                 .map(|s| s.focus_control_feature_enabled)
                 .unwrap_or(false);
-            if !feat_enabled {
-                let payload = serde_json::json!({
-                    "command": null,
-                    "feature_enabled": false,
-                });
-                return HttpResponse::ok_json(serde_json::to_vec(&payload).unwrap_or_default());
-            }
-            match automation::pending_on(v2.storage.connection_mut(), now_sec) {
-                Ok(Some(cmd)) if cmd.action == "focus.apply" || cmd.action == "focus.release" => {
+            match automation::poll_focus_command_on(
+                v2.storage.connection_mut(),
+                &peer_auth.peer_id,
+                &grant.epoch,
+                grant.revision,
+                nonce,
+                now,
+            ) {
+                Ok(cmd_opt) => {
                     let payload = serde_json::json!({
-                        "command": cmd,
-                        "feature_enabled": true,
+                        "command": cmd_opt,
+                        "feature_enabled": feat_enabled,
+                        "server_utc_ms": now,
                     });
                     HttpResponse::ok_json(serde_json::to_vec(&payload).unwrap_or_default())
                 }
-                _ => {
-                    let payload = serde_json::json!({
-                        "command": null,
-                        "feature_enabled": true,
-                    });
-                    HttpResponse::ok_json(serde_json::to_vec(&payload).unwrap_or_default())
-                }
+                Err(e) => HttpResponse::bad_request(&e.to_string()),
             }
         }
         ("POST", "/v1/focus/ack") => {
@@ -1002,6 +1003,9 @@ fn handle_sync_http(
             };
             let Some(cmd_id) = val.get("id").and_then(serde_json::Value::as_str) else {
                 return HttpResponse::bad_request("missing command id");
+            };
+            let Some(nonce) = val.get("nonce").and_then(serde_json::Value::as_str) else {
+                return HttpResponse::bad_request("missing ack nonce");
             };
             let Some(result) = val.get("result").and_then(serde_json::Value::as_str) else {
                 return HttpResponse::bad_request("missing result");
@@ -1017,7 +1021,14 @@ fn handle_sync_http(
                 true,
                 now,
             );
-            match automation::ack_on(v2.storage.connection_mut(), cmd_id, result, now_sec) {
+            match automation::ack_focus_command_on(
+                v2.storage.connection_mut(),
+                &peer_auth.peer_id,
+                cmd_id,
+                nonce,
+                result,
+                now,
+            ) {
                 Ok(()) => HttpResponse::ok_json(
                     serde_json::to_vec(&serde_json::json!({"ok": true})).unwrap_or_default(),
                 ),
@@ -1809,6 +1820,7 @@ fn main() {
         .checked_sub(WALLPAPER_CHECK_INTERVAL)
         .unwrap_or_else(Instant::now);
     let mut wp_force_refresh = false;
+    let mut off_plan_since_sec: Option<(String, i64)> = None;
     let mut end_session_done: Option<Arc<(Mutex<bool>, Condvar)>> = None;
 
     loop {
@@ -3389,18 +3401,90 @@ fn main() {
         let now_utc = clock.now_utc_ms();
         let now_sec = now_utc / 1000;
         let _ = automation::tick_on(storage.connection_mut(), now_sec);
-        let focus_feat_on = automation::state_on(storage.connection())
-            .map(|s| s.focus_control_feature_enabled)
-            .unwrap_or(false);
-        if focus_feat_on
-            && let Ok(Some(cmd)) = automation::pending_on(storage.connection_mut(), now_sec)
-            && cmd.action == "notification.show"
-        {
-            show_tray_balloon(
-                "LifeOS Gentle Nudge",
-                "You appear off-plan for this study session.",
-            );
-            let _ = automation::ack_on(storage.connection_mut(), &cmd.id, "shown", now_sec);
+        if let Ok(auto_st) = automation::state_on(storage.connection()) {
+            // Live context -> automation hook: sustained high-confidence off-plan during active focus
+            if auto_st.consent
+                && !auto_st.halted
+                && let Some(ref focus_sess) = auto_st.focus_session
+            {
+                let off_plan_now = evaluate_live_off_plan(
+                    &storage,
+                    &active_rules,
+                    &fg_rec,
+                    &br_rec,
+                    session_unlocked && !pause_state.paused && !suspended,
+                    now_utc,
+                );
+                if off_plan_now {
+                    let since = match off_plan_since_sec.as_ref() {
+                        Some((sess, t0)) if sess == focus_sess => *t0,
+                        _ => {
+                            off_plan_since_sec = Some((focus_sess.clone(), now_sec));
+                            now_sec
+                        }
+                    };
+                    let sustained = now_sec.saturating_sub(since);
+                    if sustained >= 30 {
+                        let quiet = is_local_quiet_hour(now_utc, DEFAULT_ZONE);
+                        let bucket = now_sec / 60;
+                        let ev = serde_json::json!({
+                            "id": format!("live-offplan-{focus_sess}-{bucket}"),
+                            "type": "context.off_plan",
+                            "source": "context",
+                            "time": now_sec,
+                            "origin": "live",
+                            "data": {
+                                "session": focus_sess,
+                                "confidence": "high",
+                                "sustained_seconds": sustained,
+                                "private": false,
+                                "conflict": false,
+                                "quiet": quiet,
+                            },
+                        });
+                        let _ = automation::ingest_on(
+                            storage.connection_mut(),
+                            "context",
+                            &ev,
+                            now_sec,
+                        );
+                    }
+                } else if off_plan_since_sec
+                    .as_ref()
+                    .is_some_and(|(s, _)| s == focus_sess)
+                {
+                    off_plan_since_sec = None;
+                    let ev = serde_json::json!({
+                        "id": format!("live-cleared-{focus_sess}-{now_utc}"),
+                        "type": "context.cleared",
+                        "source": "context",
+                        "time": now_sec,
+                        "origin": "live",
+                        "data": { "session": focus_sess },
+                    });
+                    let _ =
+                        automation::ingest_on(storage.connection_mut(), "context", &ev, now_sec);
+                }
+            } else {
+                off_plan_since_sec = None;
+            }
+
+            // Local tray notifications are decoupled from remote mobile focus feature flag
+            // and pull strictly from target = 'local_tray' so phone focus commands are never stolen.
+            if auto_st.consent
+                && !auto_st.halted
+                && let Ok(Some(cmd)) = automation::pending_for_target_on(
+                    storage.connection_mut(),
+                    "local_tray",
+                    now_sec,
+                )
+            {
+                show_tray_balloon(
+                    "LifeOS Gentle Nudge",
+                    "You appear off-plan for this study session.",
+                );
+                let _ = automation::ack_on(storage.connection_mut(), &cmd.id, "shown", now_sec);
+            }
         }
 
         if let Some(_drift) = jump_detector.check_jump(&clock) {
@@ -3806,11 +3890,116 @@ fn apply_live_external_op(
                             }
                         }
                     }
+                    // Live verified lecture end hook: only fires on live committed `ended` with
+                    // `completed_verified` (never on pause, buffer, seek, or backfill/replay!).
+                    if op.state_key.as_deref() == Some("ended")
+                        && prog.completion_status == "completed_verified"
+                        && let Ok(auto_st) = automation::state_on(storage.connection())
+                        && let Some(active_sess) = auto_st.focus_session
+                    {
+                        let now_sec = now_utc_ms / 1000;
+                        let ev = serde_json::json!({
+                            "id": format!("live-lec-end-{}-{}", op.op_id, lecture_id),
+                            "type": "lecture.ended",
+                            "source": "student",
+                            "time": now_sec,
+                            "origin": "live",
+                            "data": {
+                                "session": active_sess,
+                                "lecture_id": lecture_id,
+                                "verified": true,
+                            },
+                        });
+                        let _ = automation::ingest_on(
+                            storage.connection_mut(),
+                            "student",
+                            &ev,
+                            now_sec,
+                        );
+                    }
                 }
             }
         }
         _ => {}
     }
+}
+
+fn is_local_quiet_hour(now_utc_ms: i64, zone: &str) -> bool {
+    use chrono::Timelike;
+    let dt = DateTime::from_timestamp_millis(now_utc_ms).unwrap_or_else(chrono::Utc::now);
+    let hour = if let Ok(tz) = zone.parse::<Tz>() {
+        dt.with_timezone(&tz).hour()
+    } else {
+        dt.hour()
+    };
+    !(7..23).contains(&hour)
+}
+
+fn evaluate_live_off_plan(
+    storage: &Storage,
+    rules: &RuleConfig,
+    fg_rec: &StreamRecorder,
+    br_rec: &StreamRecorder,
+    active_session_ok: bool,
+    now_utc_ms: i64,
+) -> bool {
+    if !active_session_ok {
+        return false;
+    }
+    let Some(fg_state) = fg_rec.current_state() else {
+        return false;
+    };
+    if fg_state.coverage != Coverage::Observed {
+        return false;
+    }
+    let Some(raw_app) = fg_state.subject_key.as_deref() else {
+        return false;
+    };
+    let norm_app = context::normalize_app_subject(raw_app);
+    let domain = br_rec.current_state().and_then(|bs| {
+        if bs.coverage == Coverage::Observed {
+            bs.payload.get("domain").and_then(serde_json::Value::as_str)
+        } else {
+            None
+        }
+    });
+
+    // Determine high-confidence category from highest-priority matching rule
+    let mut best_rule: Option<&context::Rule> = None;
+    for r in &rules.rules {
+        let app_match = r
+            .app
+            .as_deref()
+            .is_none_or(|a| a.eq_ignore_ascii_case(norm_app.as_ref()));
+        let dom_match = match (&r.domain, domain) {
+            (Some(rd), Some(d)) => context::host_match(d, rd, r.subdomains),
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        if app_match && dom_match && best_rule.is_none_or(|cur| r.priority > cur.priority) {
+            best_rule = Some(r);
+        }
+    }
+    let Some(matched) = best_rule else {
+        return false;
+    };
+    if matched.confidence != "high" {
+        return false;
+    }
+    let date_str = today_local_date(now_utc_ms, DEFAULT_ZONE);
+    if let Ok(Some(plan)) = storage.get_plan(&date_str) {
+        if plan.rest_day {
+            return false;
+        }
+        return plan
+            .blocked_categories
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(&matched.category));
+    }
+    matches!(
+        matched.category.as_str(),
+        "distraction" | "entertainment" | "social" | "gaming"
+    )
 }
 
 fn build_status(
