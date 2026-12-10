@@ -1,25 +1,12 @@
 use std::collections::{HashMap, VecDeque};
 
-use lifeos_contracts::DailySnapshot;
+use lifeos_contracts::{BusEventDto, BusPollResult, DailySnapshot};
 use uuid::Uuid;
 
 pub const SUBSCRIBER_QUEUE_CAPACITY: usize = 64;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BusEvent {
-    SnapshotPublished { seq: u64, as_of_ms: i64 },
-    PlanUpdated { local_date: String, revision: u64 },
-    RulesUpdated { revision: u64 },
-    CapturePaused { paused: bool },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SubscriberPoll {
-    pub engine_epoch: Uuid,
-    pub events: Vec<BusEvent>,
-    pub resync_required: bool,
-    pub latest_snapshot: Option<DailySnapshot>,
-}
+pub type BusEvent = BusEventDto;
+pub type SubscriberPoll = BusPollResult;
 
 struct SubscriberState {
     queue: VecDeque<BusEvent>,
@@ -120,7 +107,7 @@ impl EventBus {
 mod tests {
     use lifeos_contracts::{
         SnapshotFocus, SnapshotHealth, SnapshotOutcomes, SnapshotPrivacy, SnapshotScore,
-        SnapshotStudy,
+        SnapshotStudy, TaskStatus,
     };
 
     use super::*;
@@ -172,13 +159,29 @@ mod tests {
     }
 
     #[test]
-    fn lagging_subscriber_triggers_full_snapshot_resync() {
+    fn lagging_subscriber_triggers_full_snapshot_resync_and_domain_events_deliver() {
         let epoch = Uuid::new_v4();
         let mut bus = EventBus::new(epoch);
         let sub_id = bus.subscribe();
-        // Initial poll consumes initial resync flag
         let first = bus.poll_subscriber(sub_id).unwrap();
         assert!(first.resync_required);
+
+        // Domain events delivered in order when not lagging
+        bus.publish_event(BusEvent::TaskChanged {
+            task_id: "task-1".to_string(),
+            status: TaskStatus::Done,
+            revision: 2,
+            utc_ms: 1_000,
+        });
+        bus.publish_event(BusEvent::LectureEvent {
+            lecture_id: "lec-1".to_string(),
+            media_id: "med-1".to_string(),
+            state: "playing".to_string(),
+            utc_ms: 2_000,
+        });
+        let p = bus.poll_subscriber(sub_id).unwrap();
+        assert!(!p.resync_required);
+        assert_eq!(p.events.len(), 2);
 
         // Overflow bounded queue (> 64 events)
         for i in 1..=70 {

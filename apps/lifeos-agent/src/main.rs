@@ -34,7 +34,8 @@ use lifeos_core::bus::{BusEvent, EventBus};
 use lifeos_core::context::{self, ContextOverride, ContextPlan, RuleConfig, SourceSpan};
 use lifeos_core::{Clock, ClockJumpDetector, StreamRecorder, StreamState, SystemClock};
 use lifeos_desktop::model::{
-    ApplyOutcome, MIN_REFRESH_MS, Monitor, RefreshGate, WallpaperOwnership, project,
+    ApplyOutcome, MIN_REFRESH_MS, Monitor, RefreshGate, RestoreOutcome, SnapshotController,
+    WallpaperOwnership, project,
 };
 use lifeos_desktop::render::{atomic_png, render};
 #[cfg(windows)]
@@ -59,6 +60,8 @@ const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
 const WALLPAPER_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 const BROWSER_FRESHNESS_TTL_MS: i64 = 90_000;
 const LECTURE_FRESHNESS_TTL_MS: i64 = 45_000;
+const PHONE_LIVE_FRESH_TTL_MS: i64 = 180_000;
+const PHONE_SYNC_FRESH_TTL_MS: i64 = 3_600_000;
 const DEFAULT_ZONE: &str = "Africa/Cairo";
 
 struct RedactedLogger {
@@ -121,6 +124,8 @@ struct WallpaperConfig {
     theme: WallpaperTheme,
     allow_aliases: bool,
     show_score: bool,
+    #[serde(default)]
+    monitor_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -884,8 +889,18 @@ fn source_freshness_label(rec: &StreamRecorder, now_mono_ms: i64, ttl_ms: i64) -
         Some(last_m) if rec.is_open() && now_mono_ms.saturating_sub(last_m) <= ttl_ms => {
             "available".to_string()
         }
-        Some(_) => "stale".to_string(),
+        Some(_) => "unavailable".to_string(),
         None => "unknown".to_string(),
+    }
+}
+
+fn stream_status_freshness(rec: &StreamRecorder, now_mono_ms: i64, ttl_ms: i64) -> String {
+    match rec.last_observed_mono_ms {
+        Some(last_m) if rec.is_open() && now_mono_ms.saturating_sub(last_m) <= ttl_ms => {
+            "live".to_string()
+        }
+        Some(_) => "stale".to_string(),
+        None => "unavailable".to_string(),
     }
 }
 
@@ -1051,24 +1066,62 @@ fn build_daily_snapshot(
             }
         };
 
+    // If daily plan has no outcomes (or no active plan), project LifeOS-native planned tasks for this date
+    if wallpaper_tasks.is_empty()
+        && let Ok(native_tasks) = storage.list_tasks(Some(&date_str), None, None)
+    {
+        for t in native_tasks {
+            if matches!(
+                t.status,
+                lifeos_contracts::TaskStatus::Todo
+                    | lifeos_contracts::TaskStatus::InProgress
+                    | lifeos_contracts::TaskStatus::Done
+            ) {
+                wallpaper_tasks.push(SnapshotTask {
+                    task_id: t.task_id,
+                    status: t.status.as_str().to_string(),
+                    public_alias: t.public_alias,
+                    alias_approved: t.alias_approved,
+                });
+            }
+        }
+    }
+
     let devices = protocol::list_devices_on(storage.connection()).unwrap_or_default();
-    let android_health = if devices.iter().any(|d| d.active) {
-        "available"
+    let active_phone = devices.iter().find(|d| d.active);
+    let phone_live_fresh = active_phone.is_some_and(|d| {
+        d.phone_confirmed_fresh
+            && d.last_live_utc_ms
+                .is_some_and(|ts| now_utc_ms.saturating_sub(ts) <= PHONE_LIVE_FRESH_TTL_MS)
+    });
+    let phone_sync_fresh = active_phone.is_some_and(|d| {
+        d.last_synced_utc_ms
+            .or(d.last_live_utc_ms)
+            .is_some_and(|ts| now_utc_ms.saturating_sub(ts) <= PHONE_SYNC_FRESH_TTL_MS)
+    });
+    // Never equate enrolled/ever-seen with live: enforce explicit freshness expiry
+    let android_health = if active_phone.is_some() {
+        if phone_live_fresh || phone_sync_fresh {
+            "available"
+        } else {
+            "unavailable"
+        }
     } else if devices.is_empty() {
         "unavailable"
     } else {
         "revoked"
     };
-    let active_phone = devices.iter().find(|d| d.active);
     let auto_state = automation::state_on(storage.connection()).ok();
     let focus_state = match auto_state.as_ref().and_then(|s| s.focus_session.as_ref()) {
         Some(_) => "active".to_string(),
         None => "idle".to_string(),
     };
-    let phone_actual = active_phone
-        .map(|d| d.phone_actual.clone())
-        .unwrap_or_else(|| "unavailable".to_string());
-    let phone_confirmed_fresh = active_phone.is_some_and(|d| d.phone_confirmed_fresh);
+    let phone_actual = match active_phone {
+        Some(d) if phone_live_fresh => d.phone_actual.clone(),
+        Some(d) if d.phone_actual == "applied" => "expired".to_string(),
+        _ => "unavailable".to_string(),
+    };
+    let phone_confirmed_fresh = phone_live_fresh;
 
     let seq = bus.next_snapshot_seq();
     let snap = DailySnapshot {
@@ -1143,10 +1196,12 @@ fn primary_monitor_geometry() -> Monitor {
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn refresh_native_wallpapers(
     storage: &mut Storage,
     cfg: &WallpaperConfig,
     snap: &DailySnapshot,
+    controller: &mut SnapshotController,
     gate: &mut RefreshGate,
     mono_ms: i64,
     dir: &Path,
@@ -1155,14 +1210,25 @@ fn refresh_native_wallpapers(
     if !cfg.enabled {
         return Ok("disabled".to_string());
     }
-    let view = project(snap, cfg.allow_aliases, cfg.show_score).map_err(|e| e.to_string())?;
+    let _ = controller.apply(snap, mono_ms, snap.as_of_ms);
+    let view = controller.current(mono_ms);
     gate.suppressed = is_fullscreen_suppressed();
     let com = ComDesktopWallpaper::open()?;
+    let (compat, compat_note) = com.check_position_compatibility();
+    if !compat {
+        return Err(compat_note.unwrap_or_else(|| "incompatible wallpaper mode".to_string()));
+    }
     let monitors = com.enumerate_monitors()?;
-    let (mon_id, mon_geo) = monitors
-        .into_iter()
-        .next()
-        .ok_or_else(|| "no active display monitors found".to_string())?;
+    let (mon_id, mon_geo) = match cfg.monitor_id.as_deref() {
+        Some(selected) => monitors
+            .into_iter()
+            .find(|(id, _)| id == selected)
+            .ok_or_else(|| format!("selected monitor '{selected}' is not attached"))?,
+        None => monitors
+            .into_iter()
+            .next()
+            .ok_or_else(|| "no active display monitors found".to_string())?,
+    };
     let layout_key = format!(
         "{}x{}:{}",
         mon_geo.width,
@@ -1180,7 +1246,7 @@ fn refresh_native_wallpapers(
     let mut ownership = WallpaperOwnership::new(com);
     if existing.is_empty() {
         ownership
-            .enable(&[mon_id.as_str()], true)
+            .enable(&[mon_id.as_str()], compat)
             .map_err(|e| e.to_string())?;
     } else {
         ownership.enabled = true;
@@ -1212,6 +1278,20 @@ fn refresh_native_wallpapers(
     let img = render(&view, &mon_geo, cfg.theme).map_err(|e| e.to_string())?;
     atomic_png(&img, &out_png).map_err(|e| format!("write wallpaper png: {e}"))?;
     let out_str = out_png.to_string_lossy().into_owned();
+
+    // Persist ownership journal with pending_path BEFORE first native COM SetWallpaper apply
+    for (mid, st) in &ownership.monitors {
+        let _ = storage.upsert_wallpaper_ownership(&WallpaperOwnershipRecord {
+            monitor_id: mid.clone(),
+            original_path: st.original.clone(),
+            last_applied_path: st.last.clone(),
+            owned: st.owned,
+            updated_utc_ms: snap.as_of_ms,
+            pending_path: (mid == &mon_id).then(|| out_str.clone()),
+            restore_error: None,
+        });
+    }
+
     let outcome = ownership.apply(&mon_id, &out_str);
 
     for (mid, st) in &ownership.monitors {
@@ -1244,32 +1324,63 @@ fn refresh_native_wallpapers(
 }
 
 #[cfg(windows)]
-fn disable_native_wallpapers(storage: &mut Storage) {
+fn disable_native_wallpapers(storage: &mut Storage, now_utc_ms: i64) -> Result<String, String> {
     let existing = storage.list_wallpaper_ownership().unwrap_or_default();
     if existing.is_empty() {
-        return;
+        return Ok("no owned monitors".to_string());
     }
-    if let Ok(com) = ComDesktopWallpaper::open() {
-        let mut ownership = WallpaperOwnership::new(com);
-        ownership.enabled = true;
-        for rec in existing {
-            ownership.monitors.insert(
-                rec.monitor_id,
-                lifeos_desktop::model::MonitorOwnership {
-                    original: rec.original_path,
-                    last: rec.last_applied_path,
-                    owned: rec.owned,
-                },
-            );
+    let com = match ComDesktopWallpaper::open() {
+        Ok(c) => c,
+        Err(e) => {
+            // Preserve recovery metadata on COM open failure!
+            for mut rec in existing {
+                rec.restore_error = Some(format!("COM open failed: {e}"));
+                rec.updated_utc_ms = now_utc_ms;
+                let _ = storage.upsert_wallpaper_ownership(&rec);
+            }
+            return Err(format!(
+                "failed to open IDesktopWallpaper to restore original wallpaper (recovery journal preserved): {e}"
+            ));
         }
-        let _ = ownership.disable();
+    };
+    let mut ownership = WallpaperOwnership::new(com);
+    ownership.enabled = true;
+    for rec in &existing {
+        ownership.monitors.insert(
+            rec.monitor_id.clone(),
+            lifeos_desktop::model::MonitorOwnership {
+                original: rec.original_path.clone(),
+                last: rec.last_applied_path.clone(),
+                owned: rec.owned,
+            },
+        );
     }
-    let _ = storage.clear_wallpaper_ownership();
+    let outcomes = ownership.disable();
+    let mut failed = Vec::new();
+    for mut rec in existing {
+        if outcomes.get(&rec.monitor_id) == Some(&RestoreOutcome::RestoreFailed) {
+            rec.restore_error =
+                Some("IDesktopWallpaper::SetWallpaper failed restoring original".to_string());
+            rec.updated_utc_ms = now_utc_ms;
+            let _ = storage.upsert_wallpaper_ownership(&rec);
+            failed.push(rec.monitor_id);
+        }
+    }
+    if failed.is_empty() {
+        let _ = storage.clear_wallpaper_ownership();
+        Ok("wallpaper disabled and owned monitors restored".to_string())
+    } else {
+        Err(format!(
+            "wallpaper disabled but restore failed for monitors {:?}; original paths preserved in journal",
+            failed
+        ))
+    }
 }
 
 #[cfg(not(windows))]
-fn disable_native_wallpapers(storage: &mut Storage) {
+fn disable_native_wallpapers(storage: &mut Storage, _now_utc_ms: i64) -> Result<String, String> {
     let _ = storage.clear_wallpaper_ownership();
+    Ok("wallpaper disabled".to_string())
 }
 
 fn main() {
@@ -1408,6 +1519,9 @@ fn main() {
     let mut mtls_srv: Option<MtlsServerHandle> = None;
     let mut srv_fp: Option<String> = None;
     let mut bus = EventBus::new(Uuid::new_v4());
+    let mut wp_controller = SnapshotController::new(wp_cfg.allow_aliases, wp_cfg.show_score);
+    wp_controller.connect(bus.engine_epoch());
+    wp_controller.set_privacy(wp_cfg.privacy_hidden);
     let mut active_rules = load_active_rules(&storage).1;
     let mut rate_limiter = ActorRateLimiter::new();
     let mut gap_recoveries: u64 = 0;
@@ -1421,6 +1535,7 @@ fn main() {
 
     let (init_sess_state, mut session_unlocked) =
         session_state_from_initial(query_initial_session_state());
+    wp_controller.set_locked(!session_unlocked);
     let _ = sess_rec.open(&mut storage, &clock, Some(init_sess_state));
     let _ = pwr_rec.open(
         &mut storage,
@@ -1540,6 +1655,7 @@ fn main() {
                 pr_rec.invalidate_and_close_gap(&mut storage);
                 let (init_s, unlocked) = session_state_from_initial(query_initial_session_state());
                 session_unlocked = unlocked;
+                wp_controller.set_locked(!session_unlocked);
                 if !suspended {
                     if sess_rec.is_open() {
                         sess_rec.set_state(&mut storage, &clock, init_s);
@@ -1572,7 +1688,19 @@ fn main() {
                         let (occ_m, occ_u) = boundary_times(mono_ms, &clock);
                         let st =
                             foreground_state_from_app(resolver.resolve_hwnd(hwnd), &active_rules);
+                        let changed = fg_rec
+                            .current_state()
+                            .map(|prev| prev.subject_key != st.subject_key)
+                            .unwrap_or(true);
+                        let subj = st.subject_key.clone();
                         fg_rec.set_state_at(&mut storage, occ_m, occ_u, st);
+                        if changed {
+                            bus.publish_event(BusEvent::ActivityChanged {
+                                app: subj,
+                                category: "observed".to_string(),
+                                utc_ms: occ_u,
+                            });
+                        }
                     }
                 }
                 NativeEvent::Presence { active, mono_ms } => {
@@ -1583,6 +1711,7 @@ fn main() {
                 }
                 NativeEvent::SessionLocked { mono_ms } => {
                     session_unlocked = false;
+                    wp_controller.set_locked(true);
                     let (occ_m, occ_u) = boundary_times(mono_ms, &clock);
                     fg_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Lock);
                     pr_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Lock);
@@ -1594,12 +1723,17 @@ fn main() {
                         occ_u,
                         StreamState::observed("locked", None),
                     );
+                    bus.publish_event(BusEvent::PrivacyChanged {
+                        hidden: true,
+                        utc_ms: occ_u,
+                    });
                     wp_force_refresh = true;
                     logger.log(occ_u, "boundary: session locked");
                 }
                 NativeEvent::SessionDisconnected { mono_ms }
                 | NativeEvent::SessionLogoff { mono_ms } => {
                     session_unlocked = false;
+                    wp_controller.set_locked(true);
                     let (occ_m, occ_u) = boundary_times(mono_ms, &clock);
                     fg_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Disconnect);
                     pr_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Disconnect);
@@ -1616,6 +1750,7 @@ fn main() {
                 NativeEvent::SessionUnlocked { mono_ms }
                 | NativeEvent::SessionConnected { mono_ms } => {
                     session_unlocked = true;
+                    wp_controller.set_locked(false);
                     let (occ_m, occ_u) = boundary_times(mono_ms, &clock);
                     if !suspended {
                         if sess_rec.is_open() {
@@ -1647,11 +1782,16 @@ fn main() {
                             );
                         }
                     }
+                    bus.publish_event(BusEvent::PrivacyChanged {
+                        hidden: wp_cfg.privacy_hidden,
+                        utc_ms: occ_u,
+                    });
                     wp_force_refresh = true;
                     logger.log(occ_u, "boundary: session unlocked/connected");
                 }
                 NativeEvent::PowerSuspend { mono_ms } => {
                     suspended = true;
+                    wp_controller.set_locked(true);
                     let (occ_m, occ_u) = boundary_times(mono_ms, &clock);
                     fg_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Suspend);
                     pr_rec.close_at(&mut storage, occ_m, occ_u, CloseReason::Suspend);
@@ -1667,6 +1807,7 @@ fn main() {
                     let (init_s, unlocked) =
                         session_state_from_initial(query_initial_session_state());
                     session_unlocked = unlocked;
+                    wp_controller.set_locked(!session_unlocked);
                     let _ = sess_rec.open_at(&mut storage, occ_m, occ_u, Some(init_s));
                     let _ = pwr_rec.open_at(
                         &mut storage,
@@ -1730,10 +1871,65 @@ fn main() {
                     wp_force_refresh = true;
                     logger.log(now, "tray: resumed");
                 }
+                NativeEvent::TrayStartFocus25m => {
+                    let now = clock.now_utc_ms();
+                    let now_sec = now / 1000;
+                    let sid = format!("tray-focus-{now}");
+                    let ev = serde_json::json!({
+                        "id": format!("ev-tray-focus-start-{now}"),
+                        "type": "focus.start",
+                        "source": "user",
+                        "time": now_sec,
+                        "origin": "live",
+                        "data": {
+                            "session": sid,
+                            "duration": 25 * 60,
+                        },
+                    });
+                    let _ = automation::ingest_on(storage.connection_mut(), "user", &ev, now_sec);
+                    bus.publish_event(BusEvent::FocusChanged {
+                        session_id: Some(sid),
+                        state: "active".to_string(),
+                        utc_ms: now,
+                    });
+                    wp_force_refresh = true;
+                    logger.log(now, "tray: focus session started (25m)");
+                }
+                NativeEvent::TrayEndFocus => {
+                    let now = clock.now_utc_ms();
+                    let now_sec = now / 1000;
+                    let active_sid = automation::state_on(storage.connection())
+                        .ok()
+                        .and_then(|s| s.focus_session)
+                        .unwrap_or_else(|| "tray-focus".to_string());
+                    let ev = serde_json::json!({
+                        "id": format!("ev-tray-focus-stop-{now}"),
+                        "type": "focus.stop",
+                        "source": "user",
+                        "time": now_sec,
+                        "origin": "live",
+                        "data": {
+                            "session": active_sid,
+                        },
+                    });
+                    let _ = automation::ingest_on(storage.connection_mut(), "user", &ev, now_sec);
+                    bus.publish_event(BusEvent::FocusChanged {
+                        session_id: None,
+                        state: "idle".to_string(),
+                        utc_ms: now,
+                    });
+                    wp_force_refresh = true;
+                    logger.log(now, "tray: focus session ended");
+                }
                 NativeEvent::TrayTogglePrivacy => {
                     let now = clock.now_utc_ms();
                     wp_cfg.privacy_hidden = !wp_cfg.privacy_hidden;
+                    wp_controller.set_privacy(wp_cfg.privacy_hidden);
                     save_wallpaper_config(&mut storage, &wp_cfg, now);
+                    bus.publish_event(BusEvent::PrivacyChanged {
+                        hidden: wp_cfg.privacy_hidden || !session_unlocked,
+                        utc_ms: now,
+                    });
                     logger.log(
                         now,
                         &format!("tray: wallpaper privacy={}", wp_cfg.privacy_hidden),
@@ -1761,6 +1957,7 @@ fn main() {
                             &mut storage,
                             &wp_cfg,
                             &snap,
+                            &mut wp_controller,
                             &mut wp_gate,
                             now_mono,
                             &dir,
@@ -2424,7 +2621,7 @@ fn main() {
                         theme,
                         allow_aliases,
                         show_score,
-                        monitor_id: _,
+                        monitor_id,
                     } => {
                         let now = clock.now_utc_ms();
                         let now_m = clock.mono_ms();
@@ -2433,6 +2630,12 @@ fn main() {
                         wp_cfg.theme = theme;
                         wp_cfg.allow_aliases = allow_aliases;
                         wp_cfg.show_score = show_score;
+                        wp_cfg.monitor_id = monitor_id;
+                        wp_controller =
+                            SnapshotController::new(wp_cfg.allow_aliases, wp_cfg.show_score);
+                        wp_controller.connect(bus.engine_epoch());
+                        wp_controller.set_privacy(wp_cfg.privacy_hidden);
+                        wp_controller.set_locked(!session_unlocked);
                         let resp = match build_daily_snapshot(
                             &storage,
                             &mut bus,
@@ -2464,7 +2667,8 @@ fn main() {
                             Ok(snap) => {
                                 #[cfg(windows)]
                                 {
-                                    if !prev_cfg.enabled {
+                                    if !prev_cfg.enabled || prev_cfg.monitor_id != wp_cfg.monitor_id
+                                    {
                                         wp_gate = RefreshGate::new(MIN_REFRESH_MS);
                                         let _ = storage.clear_wallpaper_ownership();
                                     }
@@ -2472,6 +2676,7 @@ fn main() {
                                         &mut storage,
                                         &wp_cfg,
                                         &snap,
+                                        &mut wp_controller,
                                         &mut wp_gate,
                                         clock.mono_ms(),
                                         &dir,
@@ -2517,17 +2722,31 @@ fn main() {
                         wp_cfg.enabled = false;
                         wp_gate = RefreshGate::new(MIN_REFRESH_MS);
                         save_wallpaper_config(&mut storage, &wp_cfg, now);
-                        disable_native_wallpapers(&mut storage);
-                        let _ = reply.send(Response::Ack {
-                            ok: true,
-                            message: "wallpaper disabled and owned monitors restored".to_string(),
-                        });
+                        let resp = match disable_native_wallpapers(&mut storage, now) {
+                            Ok(msg) => Response::Ack {
+                                ok: true,
+                                message: msg,
+                            },
+                            Err(e) => {
+                                logger.log(now, &format!("wallpaper restore error: {e}"));
+                                Response::Error {
+                                    code: "WALLPAPER_RESTORE_ERROR".to_string(),
+                                    message: e,
+                                }
+                            }
+                        };
+                        let _ = reply.send(resp);
                     }
                     Request::WallpaperPrivacy { hidden } => {
                         let now = clock.now_utc_ms();
                         let now_m = clock.mono_ms();
                         wp_cfg.privacy_hidden = hidden;
+                        wp_controller.set_privacy(hidden);
                         save_wallpaper_config(&mut storage, &wp_cfg, now);
+                        bus.publish_event(BusEvent::PrivacyChanged {
+                            hidden: wp_cfg.privacy_hidden || !session_unlocked,
+                            utc_ms: now,
+                        });
                         if wp_cfg.enabled
                             && let Ok(snap) = build_daily_snapshot(
                                 &storage,
@@ -2555,6 +2774,7 @@ fn main() {
                                 &mut storage,
                                 &wp_cfg,
                                 &snap,
+                                &mut wp_controller,
                                 &mut wp_gate,
                                 clock.mono_ms(),
                                 &dir,
@@ -2625,6 +2845,7 @@ fn main() {
                                 {
                                     apply_live_external_op(
                                         &mut storage,
+                                        &mut bus,
                                         &clock,
                                         &actor,
                                         &op,
@@ -2729,6 +2950,12 @@ fn main() {
                             now_u,
                         ) {
                             Ok(task) => {
+                                bus.publish_event(BusEvent::TaskChanged {
+                                    task_id: task.task_id.clone(),
+                                    revision: task.revision,
+                                    status: task.status,
+                                    utc_ms: now_u,
+                                });
                                 wp_force_refresh = true;
                                 Response::Task(task)
                             }
@@ -2777,6 +3004,12 @@ fn main() {
                             now_u,
                         ) {
                             Ok(task) => {
+                                bus.publish_event(BusEvent::TaskChanged {
+                                    task_id: task.task_id.clone(),
+                                    revision: task.revision,
+                                    status: task.status,
+                                    utc_ms: now_u,
+                                });
                                 wp_force_refresh = true;
                                 Response::Task(task)
                             }
@@ -2853,31 +3086,7 @@ fn main() {
                         let resp = match bus.poll_subscriber(subscriber_id) {
                             Some(poll) => Response::BusPoll(lifeos_contracts::BusPollResult {
                                 engine_epoch: poll.engine_epoch,
-                                events: poll
-                                    .events
-                                    .into_iter()
-                                    .map(|ev| match ev {
-                                        BusEvent::SnapshotPublished { seq, as_of_ms } => {
-                                            lifeos_contracts::BusEventDto::SnapshotPublished {
-                                                seq,
-                                                as_of_ms,
-                                            }
-                                        }
-                                        BusEvent::PlanUpdated {
-                                            local_date,
-                                            revision,
-                                        } => lifeos_contracts::BusEventDto::PlanUpdated {
-                                            local_date,
-                                            revision,
-                                        },
-                                        BusEvent::RulesUpdated { revision } => {
-                                            lifeos_contracts::BusEventDto::RulesUpdated { revision }
-                                        }
-                                        BusEvent::CapturePaused { paused } => {
-                                            lifeos_contracts::BusEventDto::CapturePaused { paused }
-                                        }
-                                    })
-                                    .collect(),
+                                events: poll.events,
                                 resync_required: poll.resync_required,
                                 latest_snapshot: poll.latest_snapshot,
                             }),
@@ -2890,10 +3099,11 @@ fn main() {
                     }
                     Request::WallpaperMonitors => {
                         #[cfg(windows)]
-                        let resp = match ComDesktopWallpaper::open()
-                            .and_then(|c| c.enumerate_monitors())
-                        {
-                            Ok(list) => Response::WallpaperMonitors {
+                        let resp = match ComDesktopWallpaper::open().and_then(|c| {
+                            let (compat, note) = c.check_position_compatibility();
+                            c.enumerate_monitors().map(|list| (compat, note, list))
+                        }) {
+                            Ok((compat, note, list)) => Response::WallpaperMonitors {
                                 monitors: list
                                     .into_iter()
                                     .map(|(id, m)| lifeos_contracts::MonitorInfo {
@@ -2901,8 +3111,8 @@ fn main() {
                                         width: m.width,
                                         height: m.height,
                                         work: m.work,
-                                        compatible: true,
-                                        compatibility_note: None,
+                                        compatible: compat,
+                                        compatibility_note: note.clone(),
                                     })
                                     .collect(),
                             },
@@ -2941,7 +3151,16 @@ fn main() {
                                 lecture_health: &lec_h,
                             },
                         );
-                        if is_focus_change && matches!(resp, Response::AutomationStatus(_)) {
+                        if is_focus_change && let Response::AutomationStatus(ref st) = resp {
+                            bus.publish_event(BusEvent::FocusChanged {
+                                session_id: st.focus_session.clone(),
+                                state: if st.focus_session.is_some() {
+                                    "active".to_string()
+                                } else {
+                                    "idle".to_string()
+                                },
+                                utc_ms: clock.now_utc_ms(),
+                            });
                             wp_force_refresh = true;
                         }
                         let _ = reply.send(resp);
@@ -3120,6 +3339,7 @@ fn main() {
                     &mut storage,
                     &wp_cfg,
                     &snap,
+                    &mut wp_controller,
                     &mut wp_gate,
                     clock.mono_ms(),
                     &dir,
@@ -3161,6 +3381,7 @@ fn main() {
 #[allow(clippy::too_many_arguments)]
 fn apply_live_external_op(
     storage: &mut Storage,
+    bus: &mut EventBus,
     _clock: &dyn Clock,
     actor: &IpcActorInfo,
     op: &ExternalIngestOp,
@@ -3323,7 +3544,7 @@ fn apply_live_external_op(
                     .get("source_revision")
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
-                let _ = storage.merge_lecture_progress(
+                if let Ok(prog) = storage.merge_lecture_progress(
                     media_id,
                     lecture_id,
                     &op.source_id,
@@ -3337,7 +3558,53 @@ fn apply_live_external_op(
                     completion_prov,
                     source_rev,
                     now_utc_ms,
-                );
+                ) {
+                    bus.publish_event(BusEvent::LectureEvent {
+                        lecture_id: lecture_id.to_string(),
+                        media_id: media_id.to_string(),
+                        state: op
+                            .state_key
+                            .clone()
+                            .unwrap_or_else(|| "observed".to_string()),
+                        utc_ms: now_utc_ms,
+                    });
+                    // Optional user-configured auto-complete policy on verified coverage completion
+                    if prog.completion_status == "completed_verified"
+                        && let Ok(linked_tasks) = storage.list_tasks(None, None, Some(lecture_id))
+                    {
+                        for t in linked_tasks {
+                            if t.status != lifeos_contracts::TaskStatus::Done
+                                && t.auto_complete_policy.as_deref() == Some("verified_coverage_90")
+                                && t.media_ref.as_deref().is_none_or(|m| m == media_id)
+                                && let Ok(updated) = storage.update_task(
+                                    &t.task_id,
+                                    t.revision,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(lifeos_contracts::TaskStatus::Done),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    "verified_lecture_completion",
+                                    Some("auto-completed by verified_coverage_90 policy"),
+                                    now_utc_ms,
+                                )
+                            {
+                                bus.publish_event(BusEvent::TaskChanged {
+                                    task_id: updated.task_id,
+                                    revision: updated.revision,
+                                    status: updated.status,
+                                    utc_ms: now_utc_ms,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -3363,12 +3630,12 @@ fn build_status(
         }
         let state = rec.current_state();
         let freshness = match rec.kind {
-            StreamKind::Browser => Some(source_freshness_label(
+            StreamKind::Browser => Some(stream_status_freshness(
                 rec,
                 now_mono_ms,
                 BROWSER_FRESHNESS_TTL_MS,
             )),
-            StreamKind::LecturePlayback => Some(source_freshness_label(
+            StreamKind::LecturePlayback => Some(stream_status_freshness(
                 rec,
                 now_mono_ms,
                 LECTURE_FRESHNESS_TTL_MS,

@@ -21,12 +21,16 @@ pub const CMD_TRAY_PAUSE_15: usize = 1001;
 pub const CMD_TRAY_RESUME: usize = 1002;
 pub const CMD_TRAY_TOGGLE_PRIVACY: usize = 1003;
 pub const CMD_TRAY_QUIT: usize = 1004;
+pub const CMD_TRAY_START_FOCUS_25: usize = 1005;
+pub const CMD_TRAY_END_FOCUS: usize = 1006;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Pause15m,
     Resume,
     TogglePrivacy,
+    StartFocus25m,
+    EndFocus,
     Quit,
 }
 
@@ -145,12 +149,16 @@ pub unsafe fn show_context_menu_for_hwnd(hwnd: HWND) -> Option<TrayAction> {
     if menu.is_null() {
         return None;
     }
-    let l_pause = to_wide_null("Pause 15 minutes");
+    let l_focus = to_wide_null("Start 25m focus session");
+    let l_end_focus = to_wide_null("End focus session");
+    let l_pause = to_wide_null("Pause capture 15m");
     let l_resume = to_wide_null("Resume capture");
-    let l_priv = to_wide_null("Toggle wallpaper privacy");
+    let l_priv = to_wide_null("Hide/show wallpaper (privacy)");
     let l_quit = to_wide_null("Quit LifeOS");
 
     unsafe {
+        AppendMenuW(menu, MF_STRING, CMD_TRAY_START_FOCUS_25, l_focus.as_ptr());
+        AppendMenuW(menu, MF_STRING, CMD_TRAY_END_FOCUS, l_end_focus.as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_TRAY_PAUSE_15, l_pause.as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_TRAY_RESUME, l_resume.as_ptr());
         AppendMenuW(menu, MF_STRING, CMD_TRAY_TOGGLE_PRIVACY, l_priv.as_ptr());
@@ -182,6 +190,8 @@ pub unsafe fn show_context_menu_for_hwnd(hwnd: HWND) -> Option<TrayAction> {
     }
 
     match cmd as usize {
+        CMD_TRAY_START_FOCUS_25 => Some(TrayAction::StartFocus25m),
+        CMD_TRAY_END_FOCUS => Some(TrayAction::EndFocus),
         CMD_TRAY_PAUSE_15 => Some(TrayAction::Pause15m),
         CMD_TRAY_RESUME => Some(TrayAction::Resume),
         CMD_TRAY_TOGGLE_PRIVACY => Some(TrayAction::TogglePrivacy),

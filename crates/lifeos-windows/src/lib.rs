@@ -56,6 +56,8 @@ pub enum NativeEvent {
     TrayPause15m,
     TrayResume,
     TrayTogglePrivacy,
+    TrayStartFocus25m,
+    TrayEndFocus,
     TrayQuit,
     EndSession { done: Arc<(Mutex<bool>, Condvar)> },
 }
@@ -85,6 +87,8 @@ impl NativeEvent {
             Self::TrayPause15m
             | Self::TrayResume
             | Self::TrayTogglePrivacy
+            | Self::TrayStartFocus25m
+            | Self::TrayEndFocus
             | Self::TrayQuit
             | Self::EndSession { .. } => None,
         }
@@ -699,6 +703,8 @@ mod imp {
                         unsafe { lifeos_desktop::tray::show_context_menu_for_hwnd(hwnd) }
                     {
                         match action {
+                            TrayAction::StartFocus25m => emit_event(NativeEvent::TrayStartFocus25m),
+                            TrayAction::EndFocus => emit_event(NativeEvent::TrayEndFocus),
                             TrayAction::Pause15m => emit_event(NativeEvent::TrayPause15m),
                             TrayAction::Resume => emit_event(NativeEvent::TrayResume),
                             TrayAction::TogglePrivacy => emit_event(NativeEvent::TrayTogglePrivacy),

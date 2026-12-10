@@ -339,6 +339,10 @@ enum PlanAction {
         #[arg(long)]
         expected_revision: u64,
     },
+    Revisions {
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        date: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -400,6 +404,7 @@ impl From<CliTheme> for WallpaperTheme {
 #[derive(Subcommand)]
 enum WallpaperAction {
     Status,
+    Monitors,
     Preview {
         path: PathBuf,
         #[arg(long, value_enum, default_value_t = CliTheme::Midnight)]
@@ -418,6 +423,8 @@ enum WallpaperAction {
         allow_aliases: bool,
         #[arg(long)]
         show_score: bool,
+        #[arg(long)]
+        monitor: Option<String>,
     },
     Disable,
     Privacy {
@@ -728,6 +735,14 @@ fn run(cli: Cli) -> i32 {
                             print_response,
                         )
                     }
+                    PlanAction::Revisions { date } => {
+                        let d = date.unwrap_or_else(today_date_str);
+                        rpc(
+                            &sid,
+                            Request::PlanRevisions { local_date: d },
+                            print_response,
+                        )
+                    }
                 },
                 Commands::Rules { action } => match action {
                     RulesAction::Show => rpc(&sid, Request::RulesGet, print_response),
@@ -805,6 +820,9 @@ fn run(cli: Cli) -> i32 {
                 },
                 Commands::Wallpaper { action } => match action {
                     WallpaperAction::Status => rpc(&sid, Request::WallpaperStatus, print_response),
+                    WallpaperAction::Monitors => {
+                        rpc(&sid, Request::WallpaperMonitors, print_response)
+                    }
                     WallpaperAction::Preview {
                         path,
                         theme,
@@ -829,13 +847,14 @@ fn run(cli: Cli) -> i32 {
                         theme,
                         allow_aliases,
                         show_score,
+                        monitor,
                     } => rpc(
                         &sid,
                         Request::WallpaperEnable {
                             theme: theme.into(),
                             allow_aliases,
                             show_score,
-                            monitor_id: None,
+                            monitor_id: monitor,
                         },
                         print_response,
                     ),

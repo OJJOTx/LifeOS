@@ -33,7 +33,13 @@ struct IDesktopWallpaperVtbl {
     get_monitor_device_path_at: unsafe extern "system" fn(*mut c_void, u32, *mut PWSTR) -> HRESULT,
     get_monitor_device_path_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
     get_monitor_rect: unsafe extern "system" fn(*mut c_void, PCWSTR, *mut RECT) -> HRESULT,
+    set_background_color: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+    get_background_color: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    set_position: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
+    get_position: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
 }
+
+const DWPOS_SPAN: i32 = 5;
 
 #[repr(C)]
 struct IDesktopWallpaper {
@@ -150,6 +156,31 @@ impl ComDesktopWallpaper {
             ));
         }
         Ok(out)
+    }
+
+    /// Check Windows wallpaper position mode (e.g. DWPOS_SPAN is incompatible with per-monitor overlays).
+    pub fn check_position_compatibility(&self) -> (bool, Option<String>) {
+        let mut pos: i32 = -1;
+        // SAFETY: COM vtable slot 11 = GetPosition.
+        let hr = unsafe { ((*(*self.ptr).vtbl).get_position)(self.ptr.cast(), &mut pos) };
+        if hr < 0 {
+            return (
+                false,
+                Some(format!(
+                    "GetPosition failed (0x{hr:08x}); wallpaper mode unverified"
+                )),
+            );
+        }
+        if pos == DWPOS_SPAN {
+            return (
+                false,
+                Some(
+                    "Windows wallpaper position is Span; switch to Fill/Fit before enabling"
+                        .to_string(),
+                ),
+            );
+        }
+        (true, None)
     }
 }
 
