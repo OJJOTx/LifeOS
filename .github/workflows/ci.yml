@@ -53,8 +53,9 @@ jobs:
         run: cargo audit
       - name: Dependency policy check
         run: cargo deny check
-      - name: Browser companion TypeScript build
+      - name: Browser companion TypeScript build & tests
         working-directory: integrations/browser
         run: |
           npm ci
           npm run build
+          npm test

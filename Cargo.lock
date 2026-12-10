@@ -738,6 +738,7 @@ dependencies = [
  "lifeos-windows",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]

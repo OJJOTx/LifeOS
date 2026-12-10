@@ -1,15 +1,30 @@
 {
   "manifest_version": 3,
   "name": "LifeOS Browser Context Companion",
-  "version": "0.1.0",
-  "description": "Privacy-minimized active-tab context companion for LifeOS (selected tab in focused window only; no browsing history).",
+  "version": "0.2.0",
+  "description": "Privacy-minimized active-tab context companion for LifeOS (selected tab in focused window only; private mode disabled; no browsing history).",
+  "incognito": "not_allowed",
   "permissions": [
     "tabs",
     "alarms",
-    "nativeMessaging"
+    "nativeMessaging",
+    "storage"
   ],
   "background": {
     "service_worker": "dist/background.js",
     "type": "module"
-  }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://youtube.com/*"
+      ],
+      "js": [
+        "dist/media_observer.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
 }
